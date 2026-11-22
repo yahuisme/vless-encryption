@@ -2,12 +2,12 @@
 # ==============================================================================
 # Xray VLESS Encryption 极简一键安装脚本
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.11.19
+# 版本: v26.11.22
 # ==============================================================================
 
 set -euo pipefail
 
-SCRIPT_VERSION="v26.11.19"
+SCRIPT_VERSION="v26.11.22"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
 XRAY_INSTALL_URL="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -22,6 +22,7 @@ REALITY_SHORT_ID_SET=false
 ROLLBACK_DIR=""
 INSTALL_ROLLBACK_DIR=""
 RECOVERY_PENDING=false
+STAGED_FILES=()
 
 trap 'on_exit $?' EXIT
 trap 'exit 130' INT
@@ -244,8 +245,12 @@ latest_xray_version() {
 }
 
 current_xray_version() {
+    local output version
     [ -x "$XRAY_BIN" ] || return 1
-    "$XRAY_BIN" version 2>/dev/null | awk 'NR==1 {gsub(/^v/, "", $2); print $2; exit}'
+    output=$("$XRAY_BIN" version 2>/dev/null) || return 1
+    version=$(awk 'NR==1 {gsub(/^v/, "", $2); print $2; exit}' <<< "$output")
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || return 1
+    printf '%s\n' "$version"
 }
 
 extract_vlessenc_value() {
@@ -334,6 +339,7 @@ write_config() {
     local port="$1" uuid="$2" decryption="$3" encryption="$4" mode="$5" private="${6:-}" public="${7:-}" sni="${8:-}" short_id="${9:-}"
     local tmp account enc_tmp reality_tmp test_log snapshot merged path config_dir was_active
     local preserve="${10:-false}"
+    cleanup_staged_files || return 1
     if [ -n "$ROLLBACK_DIR" ] && [ -d "$ROLLBACK_DIR" ]; then
         error "存在未完成恢复，请先处理快照：$ROLLBACK_DIR"; return 1
     fi
@@ -352,6 +358,7 @@ write_config() {
     config_dir=${XRAY_CONFIG%/*}
     if [ ! -d "$config_dir" ]; then install -d -m 0755 "$config_dir" || return 1; fi
     tmp=$(mktemp "${XRAY_CONFIG}.tmp.XXXXXX.json") || return 1
+    STAGED_FILES+=("$tmp")
     chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
     if [ "$mode" = reality ]; then
         jq -n --argjson port "$port" --arg uuid "$uuid" --arg decryption "$decryption" --arg private "$private" --arg sni "$sni" --arg sid "$short_id" '
@@ -365,6 +372,7 @@ write_config() {
             rm -f "$tmp"; error "现有配置必须为包含入站的单个 JSON 对象，未修改配置。"; return 1
         fi
         merged=$(mktemp "${XRAY_CONFIG}.tmp.XXXXXX.json") || { rm -f "$tmp"; return 1; }
+        STAGED_FILES+=("$merged")
         # Only update owned parameters; preserve listeners, clients and user extensions.
         if ! jq --slurpfile new "$tmp" '
           .inbounds[0] |= (
@@ -419,6 +427,7 @@ write_config() {
         rm -f "$tmp"; error "端口与保留的入站冲突或配置无效，未修改配置。"; return 1
     fi
     test_log=$(mktemp) || { rm -f "$tmp"; return 1; }
+    STAGED_FILES+=("$test_log")
     chmod 600 "$test_log" || { rm -f "$tmp" "$test_log"; return 1; }
     if ! "$XRAY_BIN" run -test -config "$tmp" >"$test_log" 2>&1; then
         error "Xray 配置校验失败，未替换现有配置。"; sed -n '1,40p' "$test_log" >&2 || true; rm -f "$tmp" "$test_log"; return 1
@@ -426,6 +435,7 @@ write_config() {
     rm -f "$test_log"
     chown "$account" "$tmp" || { rm -f "$tmp"; return 1; }
     snapshot=$(mktemp -d /tmp/xray-rollback.XXXXXX) || { rm -f "$tmp"; return 1; }
+    STAGED_FILES+=("$snapshot")
     if ! chmod 700 "$snapshot" ||
        ! { [ ! -f "$XRAY_CONFIG" ] || cp -p "$XRAY_CONFIG" "$snapshot/config.json"; } ||
        ! { [ ! -f "$ENCRYPTION_INFO" ] || cp -p "$ENCRYPTION_INFO" "$snapshot/encryption.info"; } ||
@@ -438,11 +448,13 @@ write_config() {
         rm -rf "$snapshot"; rm -f "$tmp"; return 1
     fi
     enc_tmp=$(mktemp "${ENCRYPTION_INFO}.tmp.XXXXXX") || { rm -rf "$snapshot"; rm -f "$tmp"; return 1; }
+    STAGED_FILES+=("$enc_tmp")
     if ! chmod 600 "$enc_tmp" || ! printf '%s\n' "$encryption" > "$enc_tmp"; then
         rm -rf "$snapshot"; rm -f "$tmp" "$enc_tmp"; return 1
     fi
     if [ "$mode" = reality ]; then
         reality_tmp=$(mktemp "${REALITY_INFO}.tmp.XXXXXX") || { rm -rf "$snapshot"; rm -f "$tmp" "$enc_tmp"; return 1; }
+        STAGED_FILES+=("$reality_tmp")
         if ! chmod 600 "$reality_tmp" || ! printf '%s|%s|%s\n' "$public" "$sni" "$short_id" > "$reality_tmp"; then
             rm -rf "$snapshot"; rm -f "$tmp" "$enc_tmp" "$reality_tmp"; return 1
         fi
@@ -465,6 +477,7 @@ write_config() {
         if [ -z "$INSTALL_ROLLBACK_DIR" ]; then rollback_config || return 1; fi
         return 1
     fi
+    cleanup_staged_files
 }
 
 valid_ipv6() {
@@ -501,26 +514,35 @@ valid_ipv4() {
     for octet in "${octets[@]}"; do [ "$octet" -le 255 ] || return 1; done
 }
 
+cache_public_ip() {
+    local ip="$1" file="$2" temporary
+    [ -d "${file%/*}" ] || return 0
+    temporary=$(mktemp "${file}.tmp.XXXXXX") || return 0
+    if ! printf '%s\n' "$ip" > "$temporary" || ! mv -Tf -- "$temporary" "$file"; then
+        rm -f -- "$temporary"
+    fi
+    return 0
+}
+
 public_ip() {
-    local ip cache_file="/usr/local/etc/xray/.public-ip"
-    # 缓存 1 天，避免每次查看配置都发起网络请求；公网 IP 变更后自动刷新
-    if [ -f "$cache_file" ] && [ -z "$(find "$cache_file" -mmin +1440 2>/dev/null)" ]; then
+    local ip endpoint cache_file="/usr/local/etc/xray/.public-ip" expired
+    # 缓存 1 天；不读取链接，不把失败请求的残缺输出当成地址。
+    if [ -f "$cache_file" ] && [ ! -L "$cache_file" ] &&
+       expired=$(find "$cache_file" -mmin +1440 2>/dev/null) && [ -z "$expired" ]; then
         ip=$(<"$cache_file")
         if valid_ipv4 "$ip" || { [[ "$ip" = \[*\] ]] && valid_ipv6 "${ip:1:${#ip}-2}"; }; then
             printf '%s\n' "$ip"; return
         fi
     fi
     for endpoint in https://api-ipv4.ip.sb/ip https://api.ipify.org https://ip.seeip.org; do
-        ip=$(curl -4fs --max-time 5 "$endpoint" 2>/dev/null || true)
-        if valid_ipv4 "$ip"; then
-            { [[ -d "${cache_file%/*}" ]] && printf '%s\n' "$ip" 2>/dev/null > "$cache_file"; } || true
+        if ip=$(curl -4fs --max-time 5 "$endpoint" 2>/dev/null) && valid_ipv4 "$ip"; then
+            cache_public_ip "$ip" "$cache_file"
             printf '%s\n' "$ip"; return
         fi
     done
     for endpoint in https://api-ipv6.ip.sb/ip https://api64.ipify.org; do
-        ip=$(curl -6fs --max-time 5 "$endpoint" 2>/dev/null || true)
-        if valid_ipv6 "$ip"; then
-            { [[ -d "${cache_file%/*}" ]] && printf '[%s]\n' "$ip" 2>/dev/null > "$cache_file"; } || true
+        if ip=$(curl -6fs --max-time 5 "$endpoint" 2>/dev/null) && valid_ipv6 "$ip"; then
+            cache_public_ip "[$ip]" "$cache_file"
             printf '[%s]\n' "$ip"; return
         fi
     done
@@ -566,6 +588,14 @@ show_subscription() {
     if [ "$security" = reality ]; then
         [ -f "$REALITY_INFO" ] || { error "缺少 REALITY 客户端信息。"; return 1; }
         IFS='|' read -r public sni sid < "$REALITY_INFO" || return 1
+        local private derived
+        private=$(jq -r '.reality.privateKey // empty' <<< "$cfg") || return 1
+        validate_reality_key "$private" || { error "REALITY 私钥无效，未生成订阅。"; return 1; }
+        keys=$("$XRAY_BIN" x25519 -i "$private") || return 1
+        derived=$(awk '/^(Password|PublicKey:|Public key:)/ {print $NF; exit}' <<< "$keys")
+        if ! validate_reality_key "$derived" || [ "$derived" != "$public" ]; then
+            error "REALITY 客户端公钥与配置私钥不对应，请先修改配置修复。"; return 1
+        fi
         if ! validate_reality_key "$public" || ! valid_sni "$sni" || ! valid_short_id "$sid"; then
             error "REALITY 客户端信息无效，请先修改配置修复。"; return 1
         fi
@@ -701,7 +731,7 @@ has_xray_residue() {
 }
 
 uninstall_xray() {
-    local confirm
+    local confirm was_active units
     if ! has_xray_residue; then
         info "Xray 未安装，无需卸载。"
         return 0
@@ -712,7 +742,8 @@ uninstall_xray() {
     read -r -p "  确定继续？[y/N]: " confirm || { error "读取确认失败，已取消卸载。"; return 2; }
     if [[ ! "$confirm" =~ ^[yY]$ ]]; then info "已取消卸载。"; return 0; fi
     print_step 1 3 "正在停止并卸载 Xray..."
-    if [ -f /etc/systemd/system/xray.service ] || systemctl is-active --quiet xray; then
+    was_active=$(xray_active_state) || return 1
+    if [ -f /etc/systemd/system/xray.service ] || [ "$was_active" = true ]; then
         systemctl stop xray || { error "停止 Xray 失败，已中止卸载。"; return 1; }
         systemctl disable xray || { error "禁用 Xray 失败，已中止卸载。"; return 1; }
     fi
@@ -734,7 +765,8 @@ uninstall_xray() {
     systemctl daemon-reload || { error "systemd 重载失败。"; return 1; }
     print_step 3 3 "正在确认卸载结果..."
     stop_xray_processes || { error "仍有 Xray 残留进程。"; return 1; }
-    if [ -e "$XRAY_BIN" ] || systemctl list-unit-files --no-legend 2>/dev/null | awk '{print $1}' | grep -qx 'xray.service'; then
+    units=$(systemctl list-unit-files --no-legend 2>/dev/null) || { error "无法确认 systemd 卸载结果，保留本脚本以便重试。"; return 1; }
+    if [ -e "$XRAY_BIN" ] || [ -L "$XRAY_BIN" ] || awk '{print $1}' <<< "$units" | grep -qx 'xray.service'; then
         error "仍检测到 Xray 文件或服务，请使用菜单 5 查看日志。"
         return 1
     fi
@@ -748,15 +780,27 @@ uninstall_xray() {
 restore_file() {
     local source="$1" target="$2" temporary
     temporary=$(mktemp "${target}.restore.XXXXXX") || return 1
-    if ! cp -p "$source" "$temporary" || ! mv -Tf "$temporary" "$target"; then
+    if ! cp -pP --remove-destination "$source" "$temporary" || ! mv -Tf "$temporary" "$target"; then
         rm -f "$temporary"
         return 1
     fi
 }
 
+cleanup_staged_files() {
+    local path failed=false
+    for path in "${STAGED_FILES[@]:-}"; do
+        [ -n "$path" ] || continue
+        [[ "$path" != "$ROLLBACK_DIR" && "$path" != "$INSTALL_ROLLBACK_DIR" ]] || continue
+        rm -rf -- "$path" || failed=true
+    done
+    STAGED_FILES=()
+    [ "$failed" = false ]
+}
+
 on_exit() {
     local status="${1:-1}" was_active=false failed=false
     trap - EXIT INT TERM
+    cleanup_staged_files || failed=true
     if [ "${RECOVERY_PENDING:-false}" = true ]; then
         failed=true
     else
@@ -803,24 +847,57 @@ clear_rollback() {
     RECOVERY_PENDING=false
     [ -z "$dir" ] || rm -rf "$dir"
 }
+
+xray_enabled_state() {
+    local state
+    state=$(systemctl show -p UnitFileState xray 2>/dev/null) || return 1
+    case "$state" in
+        UnitFileState=enabled|UnitFileState=enabled-runtime|UnitFileState=disabled|UnitFileState=static|UnitFileState=indirect|UnitFileState=linked|UnitFileState=linked-runtime|UnitFileState=alias)
+            printf '%s\n' "${state#UnitFileState=}" ;;
+        *) error "无法确认 Xray 服务启用状态。"; return 1 ;;
+    esac
+}
+
+restore_enablement() {
+    local desired current
+    [ -f "$INSTALL_ROLLBACK_DIR/enablement" ] || return 0
+    desired=$(< "$INSTALL_ROLLBACK_DIR/enablement")
+    current=$(xray_enabled_state) || return 1
+    [ "$desired" != "$current" ] || return 0
+    case "$desired" in
+        enabled) systemctl disable xray && systemctl enable xray || return 1 ;;
+        enabled-runtime) systemctl disable xray && systemctl enable --runtime xray || return 1 ;;
+        disabled) systemctl disable xray || return 1 ;;
+        *) error "服务启用状态已改变，请按快照手动恢复：$desired"; return 1 ;;
+    esac
+    current=$(xray_enabled_state) && [ "$desired" = "$current" ]
+}
+
 begin_install_snapshot() {
-    local dir geo was_active
+    local dir geo was_active enabled=''
     if { [ -n "$INSTALL_ROLLBACK_DIR" ] && [ -d "$INSTALL_ROLLBACK_DIR" ]; } ||
        { [ -n "$ROLLBACK_DIR" ] && [ -d "$ROLLBACK_DIR" ]; }; then
         error "存在未完成恢复，请先处理快照：${INSTALL_ROLLBACK_DIR:-$ROLLBACK_DIR}"; return 1
     fi
     was_active=$(xray_active_state) || return 1
+    if [ -f /etc/systemd/system/xray.service ]; then enabled=$(xray_enabled_state) || return 1; fi
     dir=$(mktemp -d /tmp/xray-install-rollback.XXXXXX) || return 1
+    STAGED_FILES+=("$dir")
     if ! chmod 700 "$dir" ||
-       ! { [ ! -e "$XRAY_BIN" ] || cp -p "$XRAY_BIN" "$dir/xray"; } ||
-       ! { [ ! -f "$XRAY_CONFIG" ] || cp -p "$XRAY_CONFIG" "$dir/config.json"; } ||
-       ! { [ ! -f "$ENCRYPTION_INFO" ] || cp -p "$ENCRYPTION_INFO" "$dir/encryption.info"; } ||
-       ! { [ ! -f "$REALITY_INFO" ] || cp -p "$REALITY_INFO" "$dir/reality.info"; }; then
+       ! { [[ ! -e "$XRAY_BIN" && ! -L "$XRAY_BIN" ]] || cp -pP "$XRAY_BIN" "$dir/xray"; } ||
+       ! { [[ ! -e "$XRAY_CONFIG" && ! -L "$XRAY_CONFIG" ]] || cp -pP "$XRAY_CONFIG" "$dir/config.json"; } ||
+       ! { [[ ! -e "$ENCRYPTION_INFO" && ! -L "$ENCRYPTION_INFO" ]] || cp -pP "$ENCRYPTION_INFO" "$dir/encryption.info"; } ||
+       ! { [[ ! -e "$REALITY_INFO" && ! -L "$REALITY_INFO" ]] || cp -pP "$REALITY_INFO" "$dir/reality.info"; }; then
         rm -rf "$dir"
         return 1
     fi
+    if ! { [ -d /usr/local/etc/xray ] || touch "$dir/config-dir-absent"; } ||
+       ! { [ -d /usr/local/share/xray ] || touch "$dir/geo-dir-absent"; } ||
+       ! { [ -z "$enabled" ] || printf '%s\n' "$enabled" > "$dir/enablement"; }; then
+        rm -rf "$dir"; return 1
+    fi
     for geo in geoip.dat geosite.dat; do
-        if [ -f "/usr/local/share/xray/$geo" ] && ! cp -p "/usr/local/share/xray/$geo" "$dir/$geo"; then
+        if [[ -e "/usr/local/share/xray/$geo" || -L "/usr/local/share/xray/$geo" ]] && ! cp -pP "/usr/local/share/xray/$geo" "$dir/$geo"; then
             rm -rf "$dir"; return 1
         fi
     done
@@ -828,7 +905,7 @@ begin_install_snapshot() {
         touch "$dir/was-active" || { rm -rf "$dir"; return 1; }
     fi
     if [ -f /etc/systemd/system/xray.service ]; then
-        cp -p /etc/systemd/system/xray.service "$dir/xray.service" || { rm -rf "$dir"; return 1; }
+        cp -pP /etc/systemd/system/xray.service "$dir/xray.service" || { rm -rf "$dir"; return 1; }
     fi
     INSTALL_ROLLBACK_DIR="$dir"
 }
@@ -837,7 +914,7 @@ restore_install_snapshot() {
     RECOVERY_PENDING=true
     error "正在恢复安装前的配置和 Xray 核心..."
     local failed=false geo fresh=false was_active
-    [ -f "$INSTALL_ROLLBACK_DIR/xray.service" ] || fresh=true
+    [[ -f "$INSTALL_ROLLBACK_DIR/xray.service" || -L "$INSTALL_ROLLBACK_DIR/xray.service" ]] || fresh=true
     was_active=$(xray_active_state) || return 1
     if [ -f /etc/systemd/system/xray.service ] || [ "$was_active" = true ]; then
         if ! systemctl stop xray; then
@@ -850,28 +927,35 @@ restore_install_snapshot() {
     if ! stop_xray_processes; then
         error "无法确认残留进程已停止；快照保留在 $INSTALL_ROLLBACK_DIR"; return 1
     fi
-    if [ -f "$INSTALL_ROLLBACK_DIR/xray" ]; then restore_file "$INSTALL_ROLLBACK_DIR/xray" "$XRAY_BIN" || failed=true; else rm -f "$XRAY_BIN" || failed=true; fi
-    if [ -f "$INSTALL_ROLLBACK_DIR/config.json" ]; then restore_file "$INSTALL_ROLLBACK_DIR/config.json" "$XRAY_CONFIG" || failed=true; else rm -f "$XRAY_CONFIG" || failed=true; fi
-    if [ -f "$INSTALL_ROLLBACK_DIR/encryption.info" ]; then restore_file "$INSTALL_ROLLBACK_DIR/encryption.info" "$ENCRYPTION_INFO" || failed=true; else rm -f "$ENCRYPTION_INFO" || failed=true; fi
-    if [ -f "$INSTALL_ROLLBACK_DIR/reality.info" ]; then restore_file "$INSTALL_ROLLBACK_DIR/reality.info" "$REALITY_INFO" || failed=true; else rm -f "$REALITY_INFO" || failed=true; fi
+    if [[ -f "$INSTALL_ROLLBACK_DIR/xray" || -L "$INSTALL_ROLLBACK_DIR/xray" ]]; then restore_file "$INSTALL_ROLLBACK_DIR/xray" "$XRAY_BIN" || failed=true; else rm -f "$XRAY_BIN" || failed=true; fi
+    if [[ -f "$INSTALL_ROLLBACK_DIR/config.json" || -L "$INSTALL_ROLLBACK_DIR/config.json" ]]; then restore_file "$INSTALL_ROLLBACK_DIR/config.json" "$XRAY_CONFIG" || failed=true; else rm -f "$XRAY_CONFIG" || failed=true; fi
+    if [[ -f "$INSTALL_ROLLBACK_DIR/encryption.info" || -L "$INSTALL_ROLLBACK_DIR/encryption.info" ]]; then restore_file "$INSTALL_ROLLBACK_DIR/encryption.info" "$ENCRYPTION_INFO" || failed=true; else rm -f "$ENCRYPTION_INFO" || failed=true; fi
+    if [[ -f "$INSTALL_ROLLBACK_DIR/reality.info" || -L "$INSTALL_ROLLBACK_DIR/reality.info" ]]; then restore_file "$INSTALL_ROLLBACK_DIR/reality.info" "$REALITY_INFO" || failed=true; else rm -f "$REALITY_INFO" || failed=true; fi
     if [ -f "$INSTALL_ROLLBACK_DIR/subscription.info" ]; then
         restore_file "$INSTALL_ROLLBACK_DIR/subscription.info" "$SUBSCRIPTION_INFO" || failed=true
     fi
     for geo in geoip.dat geosite.dat; do
-        if [ -f "$INSTALL_ROLLBACK_DIR/$geo" ]; then
+        if [[ -f "$INSTALL_ROLLBACK_DIR/$geo" || -L "$INSTALL_ROLLBACK_DIR/$geo" ]]; then
             restore_file "$INSTALL_ROLLBACK_DIR/$geo" "/usr/local/share/xray/$geo" || failed=true
         else
             rm -f "/usr/local/share/xray/$geo" || failed=true
         fi
     done
-    if [ -f "$INSTALL_ROLLBACK_DIR/xray.service" ]; then
+    if [[ -f "$INSTALL_ROLLBACK_DIR/xray.service" || -L "$INSTALL_ROLLBACK_DIR/xray.service" ]]; then
         restore_file "$INSTALL_ROLLBACK_DIR/xray.service" /etc/systemd/system/xray.service || failed=true
     elif [ ! -f "$INSTALL_ROLLBACK_DIR/xray" ]; then
         rm -f /etc/systemd/system/xray.service /etc/systemd/system/xray@.service || failed=true
         rm -rf /etc/systemd/system/xray.service.d /etc/systemd/system/xray@.service.d || failed=true
     fi
+    if [ -f "$INSTALL_ROLLBACK_DIR/config-dir-absent" ] && [ -d /usr/local/etc/xray ]; then
+        rmdir --ignore-fail-on-non-empty /usr/local/etc/xray || failed=true
+    fi
+    if [ -f "$INSTALL_ROLLBACK_DIR/geo-dir-absent" ] && [ -d /usr/local/share/xray ]; then
+        rmdir --ignore-fail-on-non-empty /usr/local/share/xray || failed=true
+    fi
     systemctl daemon-reload || failed=true
-    if [ "$failed" = false ] && [ -f "$INSTALL_ROLLBACK_DIR/was-active" ] && [ -x "$INSTALL_ROLLBACK_DIR/xray" ]; then
+    restore_enablement || failed=true
+    if [ "$failed" = false ] && [ -f "$INSTALL_ROLLBACK_DIR/was-active" ] && [ -x "$XRAY_BIN" ]; then
         restart_xray || failed=true
     fi
     if [ "$failed" = true ]; then
@@ -888,8 +972,24 @@ clear_install_snapshot() {
     RECOVERY_PENDING=false
     [ -z "$dir" ] || rm -rf "$dir"
 }
+validate_install_paths() {
+    local path
+    # 官方 install 会原地写核心、数据与日志；链接不能靠替换路径回滚其目标。
+    for path in "$XRAY_BIN" /usr/local/share/xray/geoip.dat /usr/local/share/xray/geosite.dat /var/log/xray/*.log; do
+        if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ]]; then
+            error "安装写入目标不是普通文件，未更改：$path"; return 1
+        fi
+    done
+    for path in /usr/local/etc/xray /usr/local/share/xray /var/log/xray; do
+        if [[ -L "$path" || ( -e "$path" && ! -d "$path" ) ]]; then
+            error "安装目录不是普通目录，未更改：$path"; return 1
+        fi
+    done
+}
+
 update_xray() {
     [ -f /etc/systemd/system/xray.service ] || { error "主服务文件缺失，请先恢复 /etc/systemd/system/xray.service。"; return 1; }
+    validate_install_paths || return 1
     begin_install_snapshot || { error "无法创建更新回滚快照。"; return 1; }
     # --without-geodata: 官方 install 默认已含 geodata 下载，与下方
     # install-geodata 重复；统一由 install-geodata 负责。
@@ -899,6 +999,8 @@ update_xray() {
         error "GeoIP/GeoSite 更新失败，正在回滚。"
     elif ! "$XRAY_BIN" run -test -config "$XRAY_CONFIG"; then
         error "新核心无法加载现有配置，正在回滚。"
+    elif ! restore_enablement; then
+        error "恢复 Xray 启用状态失败，正在回滚。"
     elif ! { if [ -f "$INSTALL_ROLLBACK_DIR/was-active" ]; then restart_xray; else systemctl stop xray; fi; }; then
         error "恢复 Xray 运行状态失败，正在回滚。"
     else
@@ -951,6 +1053,7 @@ install_selected() {
     local total=4 path
     local -a service_args=()
     [ "$mode" != reality ] || total=5
+    validate_install_paths || return 1
     if [ -f /etc/systemd/system/xray.service ]; then
         service_args=(--no-update-service)
     else
@@ -983,14 +1086,17 @@ install_selected() {
         print_step 4 "$total" "正在写入并校验配置..."
         write_config "$port" "$uuid" "$dec" "$enc" encryption || { abort_install; return 1; }
     fi
-    if ! restart_xray; then
+    if ! restore_enablement ||
+       ! { if [ -f "$INSTALL_ROLLBACK_DIR/xray.service" ] || [ -L "$INSTALL_ROLLBACK_DIR/xray.service" ]; then
+               if [ -f "$INSTALL_ROLLBACK_DIR/was-active" ]; then restart_xray; else systemctl stop xray; fi
+           else restart_xray; fi; }; then
         abort_install || return 1
         return 1
     fi
     clear_rollback || return 1
     clear_install_snapshot || return 1
     success "安装完成：$([ "$mode" = reality ] && echo 'VLESS Encryption + REALITY' || echo 'VLESS Encryption')。"
-    show_subscription || info "Xray 已安装并运行，但暂时无法生成订阅链接。"
+    show_subscription || info "Xray 已安装，但暂时无法生成订阅链接。"
     return 0
 }
 
@@ -1225,6 +1331,11 @@ EOF
 }
 
 main() {
+    if [ "${1:-}" = --help ] || [ "${1:-}" = -h ]; then
+        if [ "$#" -ne 1 ]; then error "选项 $1 不接受多余参数"; return 2; fi
+        show_help
+        return 0
+    fi
     if [ "$#" -gt 0 ] && [ "$1" != install ]; then error "未知参数: $1"; return 2; fi
     if [ "$#" -eq 0 ]; then
         if [ ! -t 0 ]; then error "交互模式需要 TTY；请使用 install 子命令及非交互参数。"; return 2; fi
@@ -1254,10 +1365,10 @@ main() {
             *) error "未知参数: $1"; show_help; exit 2 ;;
         esac
     done
-    valid_port "$port" || { error "端口无效。"; exit 1; }; valid_auth "$AUTH_MODE" || { error "认证模式无效。"; exit 1; }; valid_appearance "$TRAFFIC_MODE" || { error "外观模式无效。"; exit 1; }
+    valid_port "$port" || { error "端口无效。"; exit 2; }; valid_auth "$AUTH_MODE" || { error "认证模式无效。"; exit 2; }; valid_appearance "$TRAFFIC_MODE" || { error "外观模式无效。"; exit 2; }
     uuid=${uuid:-$(cat /proc/sys/kernel/random/uuid)}
-    valid_uuid "$uuid" || { error "UUID 格式无效。"; exit 1; }
-    if [ -n "$sni" ]; then INSTALL_MODE=reality; valid_sni "$sni" || { error "SNI 域名格式无效。"; exit 1; }; valid_short_id "$sid" || { error "Short ID 格式无效。"; exit 1; }
+    valid_uuid "$uuid" || { error "UUID 格式无效。"; exit 2; }
+    if [ -n "$sni" ]; then INSTALL_MODE=reality; valid_sni "$sni" || { error "SNI 域名格式无效。"; exit 2; }; valid_short_id "$sid" || { error "Short ID 格式无效。"; exit 2; }
     else INSTALL_MODE=encryption; [ "$REALITY_SHORT_ID_SET" = false ] || { error "--short-id 只能与 --sni（REALITY 模式）一起使用。"; exit 2; }; fi
     require_root_and_dependencies || return 1
     # 端口占用预检查（同端口重装豁免）
@@ -1269,23 +1380,5 @@ main() {
 # 兼容 bash <(curl ...)、直接执行与 curl ... | bash 管道方式；
 # ${BASH_SOURCE[0]:-} 兼容 set -u 下管道模式的空数组
 if [ "${BASH_SOURCE[0]:-}" = "$0" ] || [ -z "${BASH_SOURCE[0]:-}" ]; then
-    if [ "${1:-}" = --help ] || [ "${1:-}" = -h ]; then
-        if [ "$#" -ne 1 ]; then
-            error "选项 $1 不接受多余参数"
-            show_help
-            exit 2
-        fi
-        show_help
-        exit 0
-    fi
-    if [ "${1:-}" = install ] && { [ "${2:-}" = --help ] || [ "${2:-}" = -h ]; }; then
-        if [ "$#" -ne 2 ]; then
-            error "选项 $2 不接受多余参数"
-            show_help
-            exit 2
-        fi
-        show_help
-        exit 0
-    fi
     main "$@"
 fi
