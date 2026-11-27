@@ -1,4 +1,4 @@
-# vless-encryption
+# VLESS Encryption 一键安装脚本
 
 版本：`v26.11.22`
 
