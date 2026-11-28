@@ -2,12 +2,12 @@
 # ==============================================================================
 # Xray VLESS Encryption 极简一键安装脚本
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.11.22
+# 版本: v26.11.28
 # ==============================================================================
 
 set -euo pipefail
 
-SCRIPT_VERSION="v26.11.22"
+SCRIPT_VERSION="v26.11.28"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
 XRAY_INSTALL_URL="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -139,13 +139,6 @@ valid_uuid() { [[ "$1" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA
 valid_auth() { [ "$1" = mlkem768 ] || [ "$1" = x25519 ]; }
 valid_appearance() { [ "$1" = native ] || [ "$1" = xorpub ] || [ "$1" = random ]; }
 
-xray_supports() {
-    local output
-    [ -x "$XRAY_BIN" ] || return 1
-    output=$("$XRAY_BIN" vlessenc 2>/dev/null) || return 1
-    grep -q 'Authentication: X25519, not Post-Quantum' <<< "$output" &&
-        grep -q 'Authentication: ML-KEM-768, Post-Quantum' <<< "$output"
-}
 service_account() {
     local user group
     user=$(systemctl show -p User xray 2>/dev/null) || return 1
@@ -339,7 +332,7 @@ write_config() {
     local port="$1" uuid="$2" decryption="$3" encryption="$4" mode="$5" private="${6:-}" public="${7:-}" sni="${8:-}" short_id="${9:-}"
     local tmp account enc_tmp reality_tmp test_log snapshot merged path config_dir was_active
     local preserve="${10:-false}"
-    cleanup_staged_files || return 1
+    cleanup_staged_files || warning "部分临时文件未能清理。"
     if [ -n "$ROLLBACK_DIR" ] && [ -d "$ROLLBACK_DIR" ]; then
         error "存在未完成恢复，请先处理快照：$ROLLBACK_DIR"; return 1
     fi
@@ -356,6 +349,7 @@ write_config() {
     was_active=$(xray_active_state) || return 1
 
     config_dir=${XRAY_CONFIG%/*}
+    if [ -L "$config_dir" ]; then error "配置目录为符号链接，未修改：$config_dir"; return 1; fi
     if [ ! -d "$config_dir" ]; then install -d -m 0755 "$config_dir" || return 1; fi
     tmp=$(mktemp "${XRAY_CONFIG}.tmp.XXXXXX.json") || return 1
     STAGED_FILES+=("$tmp")
@@ -477,7 +471,8 @@ write_config() {
         if [ -z "$INSTALL_ROLLBACK_DIR" ]; then rollback_config || return 1; fi
         return 1
     fi
-    cleanup_staged_files
+    # The caller still needs to apply or roll back the committed config.
+    cleanup_staged_files || warning "部分临时文件未能清理。"
 }
 
 valid_ipv6() {
@@ -554,13 +549,14 @@ link_config() {
       if length == 1 then .[0].inbounds[0] else empty end |
       select(.protocol == "vless") |
       (.settings.clients // .settings.users)[0] as $user |
+      (if $user.flow == null or $user.flow == "" then .settings.flow else $user.flow end) as $flow |
       (.streamSettings.method // .streamSettings.network // "raw") as $method |
       (.streamSettings.security // "none") as $security |
       select(($method == "tcp" or $method == "raw") and
              ($security == "none" or $security == "reality") and
-             $user.flow == "xtls-rprx-vision" and $user.id and .port and
+             $flow == "xtls-rprx-vision" and $user.id and .port and
              (.settings.decryption | type == "string" and length > 0 and . != "none")) |
-      {uuid: $user.id, port, listen: (.listen // "::"), security: $security,
+      {uuid: $user.id, port, listen: (.listen // "::"), security: $security, decryption: .settings.decryption,
        reality: .streamSettings.realitySettings}' "$XRAY_CONFIG" 2>/dev/null
 }
 
@@ -787,20 +783,22 @@ restore_file() {
 }
 
 cleanup_staged_files() {
-    local path failed=false
+    local path
+    local -a remaining=()
     for path in "${STAGED_FILES[@]:-}"; do
         [ -n "$path" ] || continue
         [[ "$path" != "$ROLLBACK_DIR" && "$path" != "$INSTALL_ROLLBACK_DIR" ]] || continue
-        rm -rf -- "$path" || failed=true
+        [[ -e "$path" || -L "$path" ]] || continue
+        rm -rf -- "$path" || remaining+=("$path")
     done
-    STAGED_FILES=()
-    [ "$failed" = false ]
+    STAGED_FILES=("${remaining[@]}")
+    [ "${#remaining[@]}" -eq 0 ]
 }
 
 on_exit() {
     local status="${1:-1}" was_active=false failed=false
     trap - EXIT INT TERM
-    cleanup_staged_files || failed=true
+
     if [ "${RECOVERY_PENDING:-false}" = true ]; then
         failed=true
     else
@@ -811,12 +809,13 @@ on_exit() {
             RECOVERY_PENDING=true
             if systemctl stop xray && stop_xray_processes && rollback_config true; then
                 if "$was_active"; then restart_xray || failed=true; fi
-                if ! "$failed"; then clear_rollback || failed=true; fi
+                if ! "$failed"; then clear_rollback; fi
             else
                 failed=true
             fi
         fi
     fi
+    cleanup_staged_files || warning "部分临时文件未能清理。"
     if "$failed"; then
         error "退出恢复未完成，请检查保留材料：${INSTALL_ROLLBACK_DIR:-${ROLLBACK_DIR:-$XRAY_CONFIG}}"
         [ "$status" -ne 0 ] || status=1
@@ -838,14 +837,13 @@ rollback_config() {
         error "配置回滚失败，请手动恢复；快照保留在 $ROLLBACK_DIR"
         return 1
     fi
-    if [ "${1:-false}" != true ]; then clear_rollback || return 1; fi
+    if [ "${1:-false}" != true ]; then clear_rollback; fi
     success "配置回滚完成。"
 }
 clear_rollback() {
     local dir="$ROLLBACK_DIR"
-    ROLLBACK_DIR=""
-    RECOVERY_PENDING=false
-    [ -z "$dir" ] || rm -rf "$dir"
+    ROLLBACK_DIR="" RECOVERY_PENDING=false
+    [ -z "$dir" ] || rm -rf -- "$dir" || warning "未能清理配置快照：$dir"
 }
 
 xray_enabled_state() {
@@ -961,16 +959,16 @@ restore_install_snapshot() {
     if [ "$failed" = true ]; then
         error "安装回滚失败，请手动恢复；快照保留在 $INSTALL_ROLLBACK_DIR"; return 1
     fi
-    # 外层已恢复，内层对应中间状态，必须先取消其恢复资格。
-    clear_rollback || return 1
-    clear_install_snapshot || return 1
+    clear_install_snapshot
     success "安装回滚完成。"
 }
 clear_install_snapshot() {
-    local dir="$INSTALL_ROLLBACK_DIR"
-    INSTALL_ROLLBACK_DIR=""
-    RECOVERY_PENDING=false
-    [ -z "$dir" ] || rm -rf "$dir"
+    local outer="$INSTALL_ROLLBACK_DIR" inner="$ROLLBACK_DIR" dir
+    # 内层对应中间状态。先解除两层恢复，再清理任何快照。
+    ROLLBACK_DIR="" INSTALL_ROLLBACK_DIR="" RECOVERY_PENDING=false
+    for dir in "$inner" "$outer"; do
+        [ -z "$dir" ] || rm -rf -- "$dir" || warning "未能清理安装快照：$dir"
+    done
 }
 validate_install_paths() {
     local path
@@ -987,9 +985,17 @@ validate_install_paths() {
     done
 }
 
+validate_existing_config() {
+    if [ ! -f "$XRAY_CONFIG" ] || ! jq -se 'length == 1 and (.[0] | type == "object")' "$XRAY_CONFIG" >/dev/null 2>&1; then
+        error "现有配置必须是单个 JSON 对象，未更新 Xray。"
+        return 1
+    fi
+}
+
 update_xray() {
     [ -f /etc/systemd/system/xray.service ] || { error "主服务文件缺失，请先恢复 /etc/systemd/system/xray.service。"; return 1; }
     validate_install_paths || return 1
+    validate_existing_config || return 1
     begin_install_snapshot || { error "无法创建更新回滚快照。"; return 1; }
     # --without-geodata: 官方 install 默认已含 geodata 下载，与下方
     # install-geodata 重复；统一由 install-geodata 负责。
@@ -1004,7 +1010,7 @@ update_xray() {
     elif ! { if [ -f "$INSTALL_ROLLBACK_DIR/was-active" ]; then restart_xray; else systemctl stop xray; fi; }; then
         error "恢复 Xray 运行状态失败，正在回滚。"
     else
-        clear_install_snapshot || return 1
+        clear_install_snapshot
         success "Xray 更新完成。"
         return 0
     fi
@@ -1075,7 +1081,6 @@ install_selected() {
     print_step 2 "$total" "正在更新 GeoIP 和 GeoSite 数据..."
     run_official_installer install-geodata || { error "Geo 数据更新失败。"; abort_install; return 1; }
     print_step 3 "$total" "正在生成 VLESS Encryption 密钥材料..."
-    xray_supports || { error "已安装的 Xray 不支持 VLESS Encryption。"; abort_install; return 1; }
     pair=$(generate_encryption_pair) || { abort_install; return 1; }; IFS='|' read -r dec enc <<< "$pair"
     if [ "$mode" = reality ]; then
         print_step 4 5 "正在生成 REALITY 密钥对..."
@@ -1093,8 +1098,7 @@ install_selected() {
         abort_install || return 1
         return 1
     fi
-    clear_rollback || return 1
-    clear_install_snapshot || return 1
+    clear_install_snapshot
     success "安装完成：$([ "$mode" = reality ] && echo 'VLESS Encryption + REALITY' || echo 'VLESS Encryption')。"
     show_subscription || info "Xray 已安装，但暂时无法生成订阅链接。"
     return 0
@@ -1126,7 +1130,7 @@ interactive_install() {
 }
 
 modify_config() {
-    local current_mode target_mode choice port uuid sni="" sid="20220701" dec enc private="" public="" pair keys input
+    local cfg current_mode target_mode choice port old_port uuid sni="" sid="20220701" dec enc private="" public="" pair keys input
     local step=0 total=1 was_active=false
     if [ -n "$INSTALL_ROLLBACK_DIR" ] && [ -d "$INSTALL_ROLLBACK_DIR" ]; then
         error "存在未完成恢复，请先处理快照：$INSTALL_ROLLBACK_DIR"; return 1
@@ -1136,10 +1140,12 @@ modify_config() {
         return 1
     fi
 
-    current_mode=$(jq -r '.inbounds[0].streamSettings.security // "none"' "$XRAY_CONFIG")
+    cfg=$(link_config) || { error "首个入站不是可修改的 VLESS Encryption（RAW/TCP + Vision）配置。"; return 1; }
+    current_mode=$(jq -r '.security' <<< "$cfg") || return 1
     [ "$current_mode" = reality ] || current_mode=encryption
-    port=$(jq -r '.inbounds[0].port' "$XRAY_CONFIG")
-    uuid=$(jq -r '(.inbounds[0].settings.clients // .inbounds[0].settings.users)[0].id' "$XRAY_CONFIG")
+    old_port=$(jq -r '.port' <<< "$cfg") || return 1
+    port=$old_port
+    uuid=$(jq -r '.uuid' <<< "$cfg") || return 1
 
     echo
     section_title "当前模式：$([ "$current_mode" = reality ] && echo 'VLESS Encryption + REALITY' || echo 'VLESS Encryption')"
@@ -1167,7 +1173,7 @@ modify_config() {
     esac
 
     read -r -p " -> 新端口 (当前: $(prompt_default "$port"), 回车保留): " input || { error "读取端口失败。"; return 2; }; port=${input:-$port}; valid_port "$port" || { error "端口无效。"; return 1; }
-    if [ "$port" != "$(current_port)" ]; then check_port "$port" || return 1; fi
+    if [ "$port" != "$old_port" ]; then check_port "$port" || return 1; fi
     read -r -p " -> 新UUID (当前: $(prompt_default "$uuid"), 回车保留): " input || { error "读取 UUID 失败。"; return 2; }; uuid=${input:-$uuid}; valid_uuid "$uuid" || { error "UUID 格式无效。"; return 1; }
 
     if [ "$target_mode" != "$current_mode" ]; then
@@ -1176,9 +1182,9 @@ modify_config() {
     fi
     if [ "$target_mode" = reality ]; then
         if [ "$current_mode" = reality ]; then
-            private=$(jq -r '.inbounds[0].streamSettings.realitySettings.privateKey // empty' "$XRAY_CONFIG")
-            sni=$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0] // empty' "$XRAY_CONFIG")
-            sid=$(jq -r '.inbounds[0].streamSettings.realitySettings.shortIds[0] // empty' "$XRAY_CONFIG")
+            private=$(jq -r '.reality.privateKey // empty' <<< "$cfg") || return 1
+            sni=$(jq -r '.reality.serverNames[0] // empty' <<< "$cfg") || return 1
+            sid=$(jq -r '.reality.shortIds[0] // empty' <<< "$cfg") || return 1
             validate_reality_key "$private" || { error "现有 REALITY 私钥无效，未修改配置。"; return 1; }
             keys=$("$XRAY_BIN" x25519 -i "$private") || return 1
             public=$(awk '/^(Password|PublicKey:|Public key:)/ {print $NF; exit}' <<< "$keys")
@@ -1198,8 +1204,8 @@ modify_config() {
     fi
 
     if [ "$target_mode" = "$current_mode" ]; then
-        dec=$(jq -r '.inbounds[0].settings.decryption' "$XRAY_CONFIG")
-        enc=$(<"$ENCRYPTION_INFO")
+        dec=$(jq -r '.decryption' <<< "$cfg") || return 1
+        enc=$(<"$ENCRYPTION_INFO") || return 1
     else
         step=$((step + 1)); print_step "$step" "$total" "正在生成 $([ "$target_mode" = reality ] && echo 'REALITY 模式' || echo 'Encryption 模式') 密钥材料..."
         pair=$(generate_encryption_pair) || return 1
@@ -1226,10 +1232,10 @@ modify_config() {
             error "回滚后 Xray 仍未运行，请检查服务；快照保留在 $ROLLBACK_DIR"
             return 1
         fi
-        clear_rollback || return 1
+        clear_rollback
         return 1
     fi
-    clear_rollback || return 1
+    clear_rollback
     [ "$was_active" = true ] || info "服务原处于停止状态，配置将在下次启动时生效。"
     success "配置已更新为 $([ "$target_mode" = reality ] && echo 'VLESS Encryption + REALITY' || echo 'VLESS Encryption')。"
     show_subscription || info "配置已更新，但暂时无法生成订阅链接。"

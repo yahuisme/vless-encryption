@@ -1,6 +1,6 @@
 # VLESS Encryption 一键安装脚本
 
-版本：`v26.11.22`
+版本：`v26.11.28`
 
 一键安装和管理 Xray 的 **VLESS Encryption**，可选叠加 **REALITY**。客户端及其内核须支持 VLESS Encryption、链接中的 `encryption` 参数和 Vision；仅支持普通 VLESS/REALITY 的客户端不适用。
 
@@ -28,7 +28,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/yahuisme/vless-encryption/ma
 - 客户端参数：`/root/xray_encryption_info.txt`、`/root/xray_reality_info.txt`；含连接凭据，请勿公开。
 - 日志：`journalctl -u xray -f --no-pager`，按 Ctrl+C 退出。
 - **安装或重装会覆盖整个 Xray 配置。请先备份，完成后重新导入节点。**
-- 修改针对首个入站，其他入站不变；写回时也会迁移 Freedom 出站的旧域名策略。回车保留当前参数；更换 SNI 会将目标改为该域名的 443 端口，需更新客户端节点。
+- 修改只适用于首个入站为 VLESS Encryption（RAW/TCP + Vision）的配置，其他入站不变；写回时也会迁移 Freedom 出站的旧域名策略。回车保留当前参数；更换 SNI 会将目标改为该域名的 443 端口，需更新客户端节点。
 - REALITY 配置已有 `mldsa65Seed` 时，订阅自动附带官方 `pqv` 验证公钥；客户端须支持 ML-DSA-65，默认不启用。
 - 保留模式时保留加密密钥；**切换模式按默认 `mlkem768/native` 重生密钥，必须重新导入节点。**
 - 重装、更新和修改配置保留原运行状态，失败时尝试回滚。重装和更新保留服务文件及原自启状态；若安装路径或受管文件为符号链接，先检查并处理链接，脚本不会写入其目标。
@@ -53,4 +53,4 @@ bash <(curl -fsSL https://raw.githubusercontent.com/yahuisme/vless-encryption/ma
 
 </details>
 
-回滚失败时保留报出的 `/tmp/xray-rollback.*` 或 `/tmp/xray-install-rollback.*`，按快照恢复并核对服务状态后再重试。重新运行不会接续恢复。请勿并发运行。
+回滚失败时，当前菜单只允许查看日志或退出。保留报出的 `/tmp/xray-rollback.*` 或 `/tmp/xray-install-rollback.*`，按快照恢复并核对服务状态后再重试。重新运行不会接续恢复。请勿并发运行。
