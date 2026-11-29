@@ -1,6 +1,6 @@
 # VLESS Encryption 一键安装脚本
 
-版本：`v26.11.28`
+版本：`v26.11.29`
 
 一键安装和管理 Xray 的 **VLESS Encryption**，可选叠加 **REALITY**。客户端及其内核须支持 VLESS Encryption、链接中的 `encryption` 参数和 Vision；仅支持普通 VLESS/REALITY 的客户端不适用。
 

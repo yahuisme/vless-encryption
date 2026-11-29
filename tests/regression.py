@@ -54,7 +54,7 @@ printf '00000000-0000-4000-8000-000000000000\\n' > "$RUN/proc/sys/kernel/random/
    if any(n in names for n in ('show_subscription','xray_status_line','modify_config')) and 'link_config()' in SRC:
     names=list(dict.fromkeys(names+['link_config']))
    if 'update_xray' in names and 'validate_existing_config()' in SRC:
-    names=list(dict.fromkeys(names+['validate_existing_config']))
+    names=list(dict.fromkeys(names+['validate_existing_config','current_xray_version']))
    if 'valid_ipv6' in names:
     names=list(dict.fromkeys(names+['valid_ipv4']))
    if any(n in names for n in ('write_config','modify_config','begin_install_snapshot','restore_install_snapshot','uninstall_xray')) and 'xray_active_state()' in SRC:
@@ -582,11 +582,11 @@ systemctl() {
 restart_xray() { [[ $(< "$XRAY_BIN") = OLD ]] && touch active restarted; }
 run_official_installer() {
  case "$1" in
- install) printf NEW > "$XRAY_BIN";;
+ install) printf '#!/bin/sh\nprintf "Xray 26.11.9 (fixture)\\n"\n' > "$XRAY_BIN";;
  install-geodata) touch geo_attempted; return 1;;
  *) return 95;; esac
 }
-if update_xray; then exit 81; fi
+if update_xray 26.11.9; then exit 81; fi
 [[ -f geo_attempted && -f restarted && -f active && -z "$INSTALL_ROLLBACK_DIR" ]]
 [[ $(< "$XRAY_BIN") = OLD && $(< "$XRAY_CONFIG") = '{}' ]]
 case "$KIND" in
@@ -638,26 +638,69 @@ restart_xray() { touch restarted; }
 [[ $(< "$SUBSCRIPTION_INFO") = ORIGINAL && $(stat -c %a "$SUBSCRIPTION_INFO") = 600 && $(< "$XRAY_CONFIG") = '{}' ]]
 if compgen -G "$RUN/snapshot-*" >/dev/null; then exit 82; fi
 ''')
+ def test_menu_update_binds_selected_version_and_rejects_wrong_readback(self):
+  names=['main_menu','current_xray_version','update_xray','begin_install_snapshot','restore_install_snapshot','clear_install_snapshot']
+  for behavior in ('older-release','same','match','no-op','wrong','failed-output','wrong-prefix'):
+   with self.subTest(behavior=behavior):
+    self.run_case(names,'BEHAVIOR='+behavior+'\n'+r'''
+mkdir -p "$RUN/system"; printf UNIT > "$RUN/system/xray.service"
+printf '{}' > "$XRAY_CONFIG"
+printf '#!/bin/sh\ncase "$1" in version) printf "Xray 26.11.9 (fixture)\\n";; *) touch parser-called;; esac\n' > "$XRAY_BIN"
+chmod +x "$XRAY_BIN"; cp -p "$XRAY_BIN" original
+systemctl() { case "$*" in *ActiveState*) printf 'ActiveState=inactive\n';; *UnitFileState*) printf 'UnitFileState=disabled\n';; stop*|daemon-reload) :;; *) return 95;; esac; }
+print_header() { :; }; menu_item() { :; }; success() { printf '%s\n' "$*" >> success-log; }
+read() { if [[ "${!#}" = choice ]]; then if [[ ! -f menu-entered ]]; then choice=2; touch menu-entered; else choice=0; fi; fi; }
+latest_xray_version() {
+ printf 'lookup\n' >> lookups
+ case "$BEHAVIOR" in older-release) printf 26.11.8;; same) printf 26.11.9;; *) printf 26.11.10;; esac
+}
+run_official_installer() {
+ printf '%s\n' "$*" >> helper-calls
+ if [[ "$1" = install ]]; then
+  case "$BEHAVIOR" in
+   match) version=26.11.10;; wrong) version=26.11.11;; no-op) return 0;;
+   failed-output|wrong-prefix) version=26.11.10;; *) return 95;;
+  esac
+  prefix=Xray; rc=0
+  [[ "$BEHAVIOR" != wrong-prefix ]] || prefix=Other
+  [[ "$BEHAVIOR" != failed-output ]] || rc=17
+  printf '#!/bin/sh\ncase "$1" in version) touch version-probed; printf "%s %s (fixture)\\n"; exit %s;; *) touch parser-called;; esac\n' "$prefix" "$version" "$rc" > "$XRAY_BIN"
+ fi
+}
+main_menu
+[[ $(<lookups) = lookup && -z "$INSTALL_ROLLBACK_DIR" ]] || exit 89
+case "$BEHAVIOR" in
+ older-release|same)
+  [[ ! -e helper-calls && ! -e parser-called ]] && cmp original "$XRAY_BIN" || { printf 'non-upgrade reached the helper\n'; exit 81; };;
+ match)
+  [[ $(<helper-calls) = $'install --version v26.11.10 --without-geodata --no-update-service\ninstall-geodata' ]] || { printf 'selected tag was not passed to helper\n'; exit 82; }
+  [[ -f version-probed && -f parser-called ]] && grep -q '更新完成' success-log || exit 83;;
+ *)
+  cmp original "$XRAY_BIN" && [[ ! -e parser-called ]] && ! grep -q '更新完成' success-log || { printf 'wrong readback did not roll back before parser/commit\n'; exit 84; }
+  [[ $(<helper-calls) = 'install --version v26.11.10 --without-geodata --no-update-service' ]] || exit 85
+  if [[ "$BEHAVIOR" != no-op ]]; then [[ -f version-probed ]] || exit 86; fi;;
+esac
+''')
  def test_stopped_update_rejects_incompatible_config(self):
   self.run_case(['update_xray','begin_install_snapshot','clear_install_snapshot'],r'''
 mkdir -p "$RUN/system"; printf UNIT > "$RUN/system/xray.service"
 printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 printf '{}' > "$XRAY_CONFIG"
 systemctl() { case "$1" in show) printf 'ActiveState=inactive\n';; is-active) return 1;; esac; }
-run_official_installer() { printf '#!/bin/sh\nprintf "checked\\n" >> "%s"\nexit 1\n' "$RUN/parser-calls" > "$XRAY_BIN"; }
+run_official_installer() { printf '#!/bin/sh\nif [ "$1" = version ]; then printf "Xray 26.11.9 (fixture)\\n"; else printf "checked\\n" >> "%s"; exit 1; fi\n' "$RUN/parser-calls" > "$XRAY_BIN"; }
 restore_install_snapshot() { touch restored; }
-if update_xray; then exit 81; fi
+if update_xray 26.11.9; then exit 81; fi
 [[ -f restored && -s "$RUN/parser-calls" && -d "$INSTALL_ROLLBACK_DIR" ]]
 ''')
  def test_update_preserves_stopped(self):
   self.run_case(['update_xray','begin_install_snapshot','clear_install_snapshot'],r'''
 mkdir -p "$RUN/system" "$RUN/geo"; printf UNIT > "$RUN/system/xray.service"
-printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
+printf '#!/bin/sh\nif [ "$1" = version ]; then printf "Xray 26.11.9 (fixture)\\n"; fi\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 printf '{}' > "$XRAY_CONFIG"
 systemctl() { case "$1" in show) printf 'ActiveState=inactive\n';; is-active) return 1;; esac; }
 run_official_installer() { printf '# updated\n' >> "$XRAY_BIN"; }
 restart_xray() { exit 81; }
-update_xray
+update_xray 26.11.9
 [[ $(tail -n 1 "$XRAY_BIN") = '# updated' && -z "$INSTALL_ROLLBACK_DIR" ]]
 ''')
  def test_stop_failure_retains_recovery(self):
@@ -1227,7 +1270,7 @@ printf UNIT > "$RUN/system/xray.service"; printf KEEP > "$RUN/unrelated"
 ln -s unrelated "$XRAY_BIN"; chmod +x "$RUN/unrelated"; printf '{}' > "$XRAY_CONFIG"
 systemctl() { case "$*" in *ActiveState*) printf 'ActiveState=inactive\n';; *UnitFileState*) printf 'UnitFileState=disabled\n';; esac; }
 run_official_installer() { touch mutated; return 1; }; restore_install_snapshot() { :; }; abort_install() { :; }
-if update_xray; then exit 81; fi
+if update_xray 26.11.9; then exit 81; fi
 [[ ! -e mutated && $(< "$RUN/unrelated") = KEEP ]]
 if install_selected 443 uuid encryption; then exit 82; fi
 [[ ! -e mutated && $(< "$RUN/unrelated") = KEEP ]]
@@ -1304,16 +1347,16 @@ done
  def test_update_checks_existing_json_before_installing_core(self):
   self.run_case(['update_xray','begin_install_snapshot','restore_install_snapshot','clear_install_snapshot'],r'''
 mkdir -p "$RUN/system"; printf UNIT > "$RUN/system/xray.service"
-printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
+printf '#!/bin/sh\nif [ "$1" = version ]; then printf "Xray 26.11.9 (fixture)\\n"; fi\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 systemctl() { case "$*" in *ActiveState*) printf 'ActiveState=inactive\n';; *UnitFileState*) printf 'UnitFileState=disabled\n';; stop*) :;; *) return 1;; esac; }
 run_official_installer() { touch installer-called; }
 for cfg in '{} {}' 'null' ''; do
  printf '%s' "$cfg" > "$XRAY_CONFIG"
- if update_xray; then exit 81; fi
+ if update_xray 26.11.9; then exit 81; fi
  [[ ! -e installer-called && -z "$INSTALL_ROLLBACK_DIR" && $(< "$XRAY_CONFIG") = "$cfg" ]] || exit 82
 done
 printf '{}' > "$XRAY_CONFIG"
-update_xray || exit 83
+update_xray 26.11.9 || exit 83
 [[ -e installer-called ]]
 ''')
  def test_staging_cleanup_failure_cannot_leave_live_config_unapplied(self):
@@ -1364,7 +1407,7 @@ for reply in UnitFileState=disabled UnitFileState=bad ''; do
  systemctl() { case "$*" in *ActiveState*) printf 'ActiveState=inactive\n';; *UnitFileState*) printf '%s\n' "$reply"; return 17;; esac; }
  run_official_installer() { touch mutated; }
  if install_selected 443 uuid encryption; then exit 81; fi
- if update_xray; then exit 82; fi
+ if update_xray 26.11.9; then exit 82; fi
  [[ ! -e mutated && -z "$INSTALL_ROLLBACK_DIR" ]] || exit 83
 done
 ''')

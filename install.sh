@@ -2,12 +2,12 @@
 # ==============================================================================
 # Xray VLESS Encryption 极简一键安装脚本
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.11.28
+# 版本: v26.11.29
 # ==============================================================================
 
 set -euo pipefail
 
-SCRIPT_VERSION="v26.11.28"
+SCRIPT_VERSION="v26.11.29"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
 XRAY_INSTALL_URL="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -241,7 +241,8 @@ current_xray_version() {
     local output version
     [ -x "$XRAY_BIN" ] || return 1
     output=$("$XRAY_BIN" version 2>/dev/null) || return 1
-    version=$(awk 'NR==1 {gsub(/^v/, "", $2); print $2; exit}' <<< "$output")
+    version=$(awk 'NR==1 {if ($1 == "Xray") print $2; exit}' <<< "$output")
+    version=${version#v}
     [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || return 1
     printf '%s\n' "$version"
 }
@@ -993,14 +994,17 @@ validate_existing_config() {
 }
 
 update_xray() {
+    local expected="$1" installed
     [ -f /etc/systemd/system/xray.service ] || { error "主服务文件缺失，请先恢复 /etc/systemd/system/xray.service。"; return 1; }
     validate_install_paths || return 1
     validate_existing_config || return 1
     begin_install_snapshot || { error "无法创建更新回滚快照。"; return 1; }
     # --without-geodata: 官方 install 默认已含 geodata 下载，与下方
     # install-geodata 重复；统一由 install-geodata 负责。
-    if ! run_official_installer install --without-geodata --no-update-service; then
+    if ! run_official_installer install --version "v$expected" --without-geodata --no-update-service; then
         error "Xray 更新失败，正在回滚。"
+    elif ! installed=$(current_xray_version) || [ "$installed" != "$expected" ]; then
+        error "未能确认已安装 Xray v$expected，正在回滚。"
     elif ! run_official_installer install-geodata; then
         error "GeoIP/GeoSite 更新失败，正在回滚。"
     elif ! "$XRAY_BIN" run -test -config "$XRAY_CONFIG"; then
@@ -1281,10 +1285,12 @@ main_menu() {
                     error "无法获取 Xray 最新版本，已取消更新。"
                 elif [ "$current_version" = "$latest_version" ]; then
                     success "Xray 已是最新版本（$current_version），无需更新。"
+                elif ! LC_ALL=C sort -CV <<< "${current_version/-/~}"$'\n'"${latest_version/-/~}"; then
+                    info "未能确认 v$latest_version 高于已安装的 v$current_version，保留现有版本。"
                 else
                     info "当前版本：$current_version，最新版本：$latest_version"
                     info "正在更新 Xray..."
-                    update_xray || true
+                    update_xray "$latest_version" || true
                 fi
                 ;;
             3) ( restart_xray ) || true ;;
