@@ -53,8 +53,12 @@ printf '00000000-0000-4000-8000-000000000000\\n' > "$RUN/proc/sys/kernel/random/
     names=list(dict.fromkeys(names+['restore_file']))
    if any(n in names for n in ('show_subscription','xray_status_line','modify_config')) and 'link_config()' in SRC:
     names=list(dict.fromkeys(names+['link_config']))
-   if 'update_xray' in names and 'validate_existing_config()' in SRC:
-    names=list(dict.fromkeys(names+['validate_existing_config','current_xray_version']))
+   if any(n in names for n in ('update_xray','install_selected')) and 'validate_retained_file_logs()' in SRC:
+    names=list(dict.fromkeys(names+['validate_retained_file_logs','service_account']))
+    if 'repair_log_paths()' in SRC:
+     names.append('repair_log_paths')
+   if 'update_xray' in names:
+    names=list(dict.fromkeys(names+['current_xray_version']))
    if 'valid_ipv6' in names:
     names=list(dict.fromkeys(names+['valid_ipv4']))
    if any(n in names for n in ('write_config','modify_config','begin_install_snapshot','restore_install_snapshot','uninstall_xray')) and 'xray_active_state()' in SRC:
@@ -318,15 +322,17 @@ cmp original "$SUBSCRIPTION_INFO"
  def test_official_wrapper_constrains_environment_paths(self):
   if not os.environ.get('PINNED_INSTALLER'):self.skipTest('set PINNED_INSTALLER to verified fixed upstream source')
   self.run_case(['run_official_installer','normalize_official_writes'],r'''
-XRAY_INSTALL_URL=fixture XRAY_INSTALL_SHA256=fixture
+XRAY_INSTALL_URL=fixture
+XRAY_INSTALL_SHA256=7f70c95f6b418da8b4f4883343d602964915e28748993870fd554383afdbe555
+XRAY_CONFIG="$RUN/etc/config.json"
 curl() { cat "$PINNED_INSTALLER"; }
-sha256sum() { return 0; }
 export DAT_PATH="$RUN/unrelated" JSON_PATH="$RUN/other-config" JSONS_PATH="$RUN/split-config"
 bash() {
- [[ "$DAT_PATH" = "$RUN/geo" && "$JSON_PATH" = "$RUN/etc" && -z "$JSONS_PATH" ]]
+ [[ "$DAT_PATH" = "$RUN/geo" && "$JSON_PATH" = "$RUN/etc" && -z "$JSONS_PATH" ]] || return 1
+ touch "$RUN/official-called"
 }
 run_official_installer install-geodata || exit 81
-[[ "$DAT_PATH" = "$RUN/unrelated" && "$JSON_PATH" = "$RUN/other-config" && "$JSONS_PATH" = "$RUN/split-config" ]]
+[[ -f "$RUN/official-called" && "$DAT_PATH" = "$RUN/unrelated" && "$JSON_PATH" = "$RUN/other-config" && "$JSONS_PATH" = "$RUN/split-config" ]]
 ''')
  def test_official_core_matrix(self):
   binary=os.environ.get('XRAY_TEST_BINARY')
@@ -392,7 +398,7 @@ rm() { [[ "${!#}" != "$RUN/staging" ]] && command rm "$@"; }
    with self.subTest(action=action):
     self.run_case(names,'ACTION='+action+'\n'+r'''
 mkdir -p "$RUN/system"
-printf BASELINE > "$XRAY_CONFIG"; printf UNIT > "$RUN/system/xray.service"
+printf '{"baseline":true}' > "$XRAY_CONFIG"; printf UNIT > "$RUN/system/xray.service"
 systemctl() { if [[ "$1" == show ]]; then printf 'ActiveState=inactive\n'; fi; }
 run_official_installer() { :; }; generate_encryption_pair() { printf 'dec|enc'; }
 write_config() { ROLLBACK_DIR="$RUN/inner"; mkdir "$ROLLBACK_DIR"; printf STALE > "$ROLLBACK_DIR/config.json"; printf NEW > "$XRAY_CONFIG"; }
@@ -418,7 +424,7 @@ success() { printf '%s\n' "$*" >> successes; }; show_subscription() { :; }; warn
 ) && result=0 || result=$?
 [[ -e cleanup-attempted && -e inner/config.json ]]
 case "$ACTION" in
- restore) [[ "$result" == 0 && -e warned && $(< "$XRAY_CONFIG") == BASELINE ]]; grep -q '安装回滚完成' successes ;;
+ restore) [[ "$result" == 0 && -e warned && $(< "$XRAY_CONFIG") == '{"baseline":true}' ]]; grep -q '安装回滚完成' successes ;;
  commit) [[ "$result" == 0 && -e warned && $(< "$XRAY_CONFIG") == NEW ]]; grep -q '安装完成' successes ;;
  interrupt) [[ "$result" == 143 && $(< "$XRAY_CONFIG") == NEW ]] ;;
 esac
@@ -549,11 +555,11 @@ run_official_installer() {
  fi
  return 1
 }
-'''+('''printf OLD > "$XRAY_BIN"; chmod +x "$XRAY_BIN"; printf ORIGINAL > "$XRAY_CONFIG"; chmod 640 "$XRAY_CONFIG"; printf UNIT > "$RUN/system/xray.service"; touch active
+'''+('''printf OLD > "$XRAY_BIN"; chmod +x "$XRAY_BIN"; printf '{"original":true}' > "$XRAY_CONFIG"; chmod 640 "$XRAY_CONFIG"; printf UNIT > "$RUN/system/xray.service"; touch active
 ''' if existing else '')+r'''
 if install_selected 443 uuid encryption; then exit 81; fi
 [[ -z "$INSTALL_ROLLBACK_DIR" ]]
-'''+('''[[ "$(<"$XRAY_BIN")" = OLD && "$(<"$XRAY_CONFIG")" = ORIGINAL && -f active ]]
+'''+('''[[ "$(<"$XRAY_BIN")" = OLD && "$(<"$XRAY_CONFIG")" = '{"original":true}' && -f active ]]
 [[ $(stat -c %a "$XRAY_CONFIG") = 640 ]]
 ''' if existing else '''[[ ! -e "$XRAY_BIN" && ! -e "$RUN/system/xray.service.d" ]]
 if install_selected 443 uuid encryption; then exit 81; fi
@@ -594,6 +600,140 @@ case "$KIND" in
  file) [[ "$SUBSCRIPTION_INFO" -ef "$RUN/same-inode" && $(< "$SUBSCRIPTION_INFO") = KEEP ]] ;;
  link) [[ $(readlink "$SUBSCRIPTION_INFO") = unrelated && $(< "$RUN/unrelated") = KEEP ]] ;;
 esac
+''')
+ @unittest.skipUnless(os.environ.get('XRAY_TEST_BINARY'), 'set XRAY_TEST_BINARY for native log parsing')
+ def test_retained_file_logs_are_checked_before_core_changes(self):
+  names=['install_selected','update_xray','begin_install_snapshot','clear_install_snapshot']
+  self.run_case(names,r'''
+CONFIG=$XRAY_CONFIG; LOG_ACTIVE_STATE=active
+mkdir "$RUN/system"; printf UNIT > "$RUN/system/xray.service"
+printf '#!/bin/sh\nif [ "$2" = -dump ]; then exec "%s" "$@"; fi\nprintf "Xray 26.11.9 (fixture)\\n"\n' "$XRAY_TEST_BINARY" > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
+systemctl() {
+ case "$*" in
+  'show -p ActiveState xray') echo "ActiveState=$LOG_ACTIVE_STATE";;
+  'show -p User xray') echo "User=$log_user";;
+  'show -p Group xray') echo "Group=$log_group";;
+  'show -p WorkingDirectory xray') echo WorkingDirectory=/proc/self/cwd/work;;
+  'stop xray') touch service-mutations;;
+ esac
+}
+mktemp() { touch snapshot-attempted; command mktemp "$@"; }
+run_official_installer() { if [[ $1 == install ]]; then touch installer-reached; systemctl stop xray; fi; }
+restore_install_snapshot() { exit 92; }
+generate_encryption_pair() { printf 'dec|enc'; }
+write_config() { :; }; restart_xray() { :; }; show_subscription() { :; }
+invoke() { if [[ $1 == update ]]; then update_xray 26.11.9; else install_selected 443 uuid encryption; fi; }
+
+mkdir -p "$RUN/work/custom"
+chmod 711 "$RUN" "$RUN/work"
+log_user=$(id -un); log_group=$(id -gn)
+if [[ $EUID == 0 ]]; then log_user=nobody; log_group=$(id -gn nobody); fi
+command chgrp "$log_group" work/custom
+chmod 770 work/custom
+printf KEEP > work/custom/existing.log
+command chgrp "$log_group" work/custom/existing.log
+for caller in update reinstall; do
+ for scenario in existing creatable journal disabled null_sink missing mixed_case exact_duplicate unwritable directory; do
+  rm -f snapshot-attempted installer-reached service-mutations
+  chmod 660 work/custom/existing.log
+  access=none; err=''; level=warning
+  case "$scenario" in
+   existing) access=custom/existing.log;;
+   creatable) err=custom/new.log;;
+   disabled) access=gone/access.log; level=NoNe;;
+   null_sink) err=/dev/null;;
+   missing|mixed_case|exact_duplicate) access=/proc/self/cwd/gone/access.log;;
+   unwritable) err=custom/existing.log; chmod 440 work/custom/existing.log;;
+   directory) err=custom/;;
+  esac
+  jq -n --arg a "$access" --arg e "$err" --arg l "$level" '{log:{access:$a,error:$e,loglevel:$l}}' > "$CONFIG"
+  case "$scenario" in
+   mixed_case) printf '{"log":{"access":"%s"},"Log":{"loglevel":"warning"}}\n' "$access" > "$CONFIG";;
+   exact_duplicate) printf '{"log":{"access":"%s"},"log":{"loglevel":"warning"}}\n' "$access" > "$CONFIG";;
+  esac
+  if invoke "$caller" > outcome 2>&1; then status=0; else status=$?; fi
+  case "$scenario" in
+   missing|mixed_case|exact_duplicate|unwritable|directory)
+    if [[ $status == 0 || -e snapshot-attempted || -e installer-reached || -e service-mutations ]] ||
+       ! grep -Fq '日志目标不可写' outcome || ! grep -Fq -- "${err:-$access}" outcome; then
+      printf '%s %s: did not refuse log destination before snapshot/stop (status %s)\n' "$caller" "$scenario" "$status" >&2
+      cat outcome >&2; exit 81
+    fi;;
+   *) [[ $status == 0 && -f installer-reached && -f snapshot-attempted ]] || { cat outcome >&2; exit 82; }
+      printf '%s %s: reached installer\n' "$caller" "$scenario";;
+  esac
+  [[ $(<work/custom/existing.log) == KEEP && ! -e work/custom/new.log && ! -e gone ]]
+ done
+done
+LOG_ACTIVE_STATE=inactive
+rm -f snapshot-attempted installer-reached
+printf '// managed by the operator\n{"log":{"error":"none"}}\n' > "$CONFIG"
+invoke reinstall > outcome 2>&1 || { cat outcome >&2; exit 83; }
+[[ -f installer-reached && -f snapshot-attempted ]]
+
+# A stale unit with no core must still be repairable. The pinned helper can
+# start the retained config, so unusable file logs must still block that path.
+for prior in journal writable duplicate_missing invalid_with_log invalid_without_log; do
+ rm -f "$XRAY_BIN" snapshot-attempted installer-reached service-mutations
+ case "$prior" in
+  journal) printf '{"log":{"loglevel":"warning"}}\n' > "$CONFIG";;
+  writable) printf '{"log":{"access":"custom/existing.log"}}\n' > "$CONFIG";;
+  duplicate_missing) printf '{"log":{"Acceſs":"/proc/self/cwd/gone/access.log"},"log":{"loglevel":"warning"}}\n' > "$CONFIG";;
+  invalid_with_log) printf '{"log":{"loglevel":"warning"},"extra":NaN}\n' > "$CONFIG";;
+  invalid_without_log) printf '{"extra":+1}\n' > "$CONFIG";;
+ esac
+ if [[ "$prior" == invalid_* ]]; then
+  if invoke reinstall > outcome 2>&1; then cat outcome >&2; exit 87; fi
+  grep -Fq '单个有效 JSON 对象' outcome || { cat outcome >&2; exit 88; }
+  [[ ! -e installer-reached && ! -e snapshot-attempted && ! -e service-mutations ]] || exit 89
+ elif [[ "$prior" == duplicate_missing ]]; then
+  if invoke reinstall > outcome 2>&1; then exit 84; fi
+  grep -Fq '日志目标不可写' outcome || { cat outcome >&2; exit 85; }
+  [[ ! -e installer-reached && ! -e snapshot-attempted && ! -e service-mutations ]]
+ else
+  invoke reinstall > outcome 2>&1 || { cat outcome >&2; exit 86; }
+  [[ -f installer-reached && -f snapshot-attempted ]]
+ fi
+done
+''')
+ def test_core_install_never_mutates_log_files(self):
+  names=['install_selected','update_xray','begin_install_snapshot','restore_install_snapshot','clear_install_snapshot','abort_install']
+  self.run_case(names,r'''
+XRAY_CONFIG="$RUN/etc/config.json"
+mkdir -p "$RUN/system"
+systemctl() { if [[ "$1" = show ]]; then printf 'ActiveState=inactive\n'; fi; }
+run_official_installer() {
+ case "$1" in
+  install)
+    if [[ " $* " != *' --without-logfiles '* ]]; then
+      mkdir -p "$RUN/logs"
+      [[ -f "$RUN/logs/custom.log" ]] || : > "$RUN/logs/access.log"
+      chmod 600 "$RUN/logs/"*.log
+    fi
+    printf '#!/bin/sh\nprintf "Xray 26.11.9 (fixture)\\n"\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN";;
+  install-geodata) touch geo-attempted; return 1;;
+  *) exit 91;;
+ esac
+}
+if install_selected 443 uuid encryption; then exit 81; fi
+[[ -e geo-attempted && ! -e "$XRAY_BIN" && -z "$INSTALL_ROLLBACK_DIR" ]]
+if [[ -e "$RUN/logs" ]]; then printf 'failed fresh install created unsnapshotted logs\n' >&2; exit 82; fi
+mkdir "$RUN/logs" "$RUN/etc"
+printf 'custom log\n' > "$RUN/logs/custom.log"; chmod 640 "$RUN/logs/custom.log"
+printf OLD > "$XRAY_BIN"; chmod +x "$XRAY_BIN"; printf '{}' > "$XRAY_CONFIG"
+printf UNIT > "$RUN/system/xray.service"
+for caller in update reinstall; do
+ rm -f geo-attempted
+ if [[ "$caller" = update ]]; then
+  if update_xray 26.11.9; then exit 83; fi
+ else
+  if install_selected 443 uuid encryption; then exit 84; fi
+ fi
+ [[ -e geo-attempted && $(<"$XRAY_BIN") = OLD && -z "$INSTALL_ROLLBACK_DIR" ]]
+ if [[ $(stat -c %a "$RUN/logs/custom.log") != 640 ]]; then
+  printf '%s changed unsnapshotted custom log permissions\n' "$caller" >&2; exit 85
+ fi
+done
 ''')
  def test_install_rollback_restores_invalidated_subscription(self):
   names=['install_selected','begin_install_snapshot','restore_install_snapshot','clear_install_snapshot','abort_install','write_config','on_exit']
@@ -673,11 +813,11 @@ case "$BEHAVIOR" in
  older-release|same)
   [[ ! -e helper-calls && ! -e parser-called ]] && cmp original "$XRAY_BIN" || { printf 'non-upgrade reached the helper\n'; exit 81; };;
  match)
-  [[ $(<helper-calls) = $'install --version v26.11.10 --without-geodata --no-update-service\ninstall-geodata' ]] || { printf 'selected tag was not passed to helper\n'; exit 82; }
+  [[ $(<helper-calls) = $'install --version v26.11.10 --without-geodata --without-logfiles --no-update-service\ninstall-geodata' ]] || { printf 'selected tag was not passed to helper\n'; exit 82; }
   [[ -f version-probed && -f parser-called ]] && grep -q '更新完成' success-log || exit 83;;
  *)
   cmp original "$XRAY_BIN" && [[ ! -e parser-called ]] && ! grep -q '更新完成' success-log || { printf 'wrong readback did not roll back before parser/commit\n'; exit 84; }
-  [[ $(<helper-calls) = 'install --version v26.11.10 --without-geodata --no-update-service' ]] || exit 85
+  [[ $(<helper-calls) = 'install --version v26.11.10 --without-geodata --without-logfiles --no-update-service' ]] || exit 85
   if [[ "$BEHAVIOR" != no-op ]]; then [[ -f version-probed ]] || exit 86; fi;;
 esac
 ''')
@@ -1177,7 +1317,7 @@ for name in ['main','check_if_running_as_root','judgment_parameters','install_fi
 (root/'official-functions.sh').write_text('\n'.join(parts)+'\n')
 PY
  cat >> "$RUN/official-functions.sh" <<'SHELL'
-DAT_PATH="$RUN/geo"; JSON_PATH="$RUN/etc"; JSONS_PATH=''; NO_GEODATA=0; NO_LOGFILES=1; N_UP_SERVICE=0
+DAT_PATH="$RUN/geo"; JSON_PATH="$RUN/etc"; JSONS_PATH=''; NO_GEODATA=0; NO_LOGFILES=0; N_UP_SERVICE=0
 HELP=0; CHECK=0; REMOVE=0; INSTALL_GEODATA=0; FORCE=0; REINSTALL=0; BETA=0; LOGROTATE=0
 INSTALL=0; LOCAL_FILE=''; SPECIFIED_VERSION=''; PROXY=''; PACKAGE_MANAGEMENT_REMOVE=fixture
 XRAY_IS_INSTALLED_BEFORE_RUNNING_SCRIPT=1; XRAY_RUNNING=$ACTIVE; MACHINE=arm64-v8a
@@ -1210,21 +1350,22 @@ done
 find "$RUN/system" -type f -exec sha256sum {} + > unit-before
 for ACTIVE in 0 1; do
  FAULT=none
- run_official_installer install --without-geodata --no-update-service || exit 81
+ run_official_installer install --without-geodata --without-logfiles --no-update-service || exit 81
  [[ $(< "$XRAY_BIN") = NEW ]]
+ [[ ! -e "$RUN/logs" ]]
  find "$RUN/system" -type f -exec sha256sum {} + > unit-after; cmp unit-before unit-after
  if [[ "$ACTIVE" = 0 ]]; then [[ ! -e "$RUN/upstream-calls" ]]; else [[ $(< "$RUN/upstream-calls") = stopstart ]]; fi
  rm -f "$RUN/upstream-calls"
 done
 for FAULT in root os download; do
  printf KEEP > "$XRAY_BIN"
- if run_official_installer install --without-geodata --no-update-service; then exit 82; fi
+ if run_official_installer install --without-geodata --without-logfiles --no-update-service; then exit 82; fi
  [[ $(< "$XRAY_BIN") = KEEP ]]
 done
 FAULT=none
 if run_official_installer invalid-argument; then exit 83; fi
 # An explicit upstream no-op exit remains successful and does not write the core.
-run_official_installer install --version v0.0.1 --without-geodata --no-update-service || exit 84
+run_official_installer install --version v0.0.1 --without-geodata --without-logfiles --no-update-service || exit 84
 [[ $(< "$XRAY_BIN") = KEEP ]]
 ''')
  def test_pinned_installer_transformations_fail_closed(self):

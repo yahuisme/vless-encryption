@@ -1,6 +1,6 @@
 # VLESS Encryption 一键安装脚本
 
-版本：`v26.11.29`
+版本：`v26.12.04`
 
 一键安装和管理 Xray 的 **VLESS Encryption**，可选叠加 **REALITY**。客户端及其内核须支持 VLESS Encryption、链接中的 `encryption` 参数和 Vision；仅支持普通 VLESS/REALITY 的客户端不适用。
 
@@ -26,7 +26,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/yahuisme/vless-encryption/ma
 - 配置：`/usr/local/etc/xray/config.json`；节点链接：`/root/xray_vless_link.txt`。
 - 保存配置时会清除本地缓存的链接文件；如未能自动重新生成，可稍后用菜单 `7` 重试。客户端已导入的链接是否仍可用，取决于连接参数是否改变。
 - 客户端参数：`/root/xray_encryption_info.txt`、`/root/xray_reality_info.txt`；含连接凭据，请勿公开。
-- 日志：`journalctl -u xray -f --no-pager`，按 Ctrl+C 退出。
+- 默认日志：`journalctl -u xray -f --no-pager`，按 Ctrl+C 退出。安装器不会预建日志文件或修改已有日志文件的权限。若更新或重装提示日志目标不可写，请修正配置中的日志路径或恢复 Xray 服务用户的写入权限后重试。
+- 核心缺失但仍有原服务和配置时，重装需要 `python3` 校验保留的配置。
 - **安装或重装会覆盖整个 Xray 配置。请先备份，完成后重新导入节点。**
 - 修改只适用于首个入站为 VLESS Encryption（RAW/TCP + Vision）的配置，其他入站不变；写回时也会迁移 Freedom 出站的旧域名策略。回车保留当前参数；更换 SNI 会将目标改为该域名的 443 端口，需更新客户端节点。
 - REALITY 配置已有 `mldsa65Seed` 时，订阅自动附带官方 `pqv` 验证公钥；客户端须支持 ML-DSA-65，默认不启用。

@@ -2,12 +2,12 @@
 # ==============================================================================
 # Xray VLESS Encryption 极简一键安装脚本
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.11.29
+# 版本: v26.12.04
 # ==============================================================================
 
 set -euo pipefail
 
-SCRIPT_VERSION="v26.11.29"
+SCRIPT_VERSION="v26.12.04"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
 XRAY_INSTALL_URL="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -879,6 +879,13 @@ begin_install_snapshot() {
         error "存在未完成恢复，请先处理快照：${INSTALL_ROLLBACK_DIR:-$ROLLBACK_DIR}"; return 1
     fi
     was_active=$(xray_active_state) || return 1
+    case "${1:-}" in
+        update) validate_retained_file_logs "$XRAY_CONFIG" || return 1 ;;
+        reinstall)
+            if [[ ( "$was_active" == true || ! -f "$XRAY_BIN" ) && ( -e "$XRAY_CONFIG" || -L "$XRAY_CONFIG" ) ]]; then
+                validate_retained_file_logs "$XRAY_CONFIG" allow_comments || return 1
+            fi ;;
+    esac
     if [ -f /etc/systemd/system/xray.service ]; then enabled=$(xray_enabled_state) || return 1; fi
     dir=$(mktemp -d /tmp/xray-install-rollback.XXXXXX) || return 1
     STAGED_FILES+=("$dir")
@@ -973,35 +980,128 @@ clear_install_snapshot() {
 }
 validate_install_paths() {
     local path
-    # 官方 install 会原地写核心、数据与日志；链接不能靠替换路径回滚其目标。
-    for path in "$XRAY_BIN" /usr/local/share/xray/geoip.dat /usr/local/share/xray/geosite.dat /var/log/xray/*.log; do
+    # 官方 install 会原地写核心和数据；链接不能靠替换路径回滚其目标。
+    for path in "$XRAY_BIN" /usr/local/share/xray/geoip.dat /usr/local/share/xray/geosite.dat; do
         if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ]]; then
             error "安装写入目标不是普通文件，未更改：$path"; return 1
         fi
     done
-    for path in /usr/local/etc/xray /usr/local/share/xray /var/log/xray; do
+    for path in /usr/local/etc/xray /usr/local/share/xray; do
         if [[ -L "$path" || ( -e "$path" && ! -d "$path" ) ]]; then
             error "安装目录不是普通目录，未更改：$path"; return 1
         fi
     done
 }
 
-validate_existing_config() {
-    if [ ! -f "$XRAY_CONFIG" ] || ! jq -se 'length == 1 and (.[0] | type == "object")' "$XRAY_CONFIG" >/dev/null 2>&1; then
-        error "现有配置必须是单个 JSON 对象，未更新 Xray。"
+repair_log_paths() {
+    if [[ ! -f "$1" ]]; then
+        error "核心缺失，无法读取保留的配置文件：$1。"
         return 1
     fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        error "核心缺失，需 Python 3 校验保留的配置；请安装 python3 后重试。"
+        return 1
+    fi
+    # Preserve duplicate keys and reject jq's nonstandard numeric literals.
+    if ! python3 -I - "$1" 2>/dev/null <<'PY'
+import json
+import sys
+
+class Object(list):
+    pass
+
+def invalid_constant(value):
+    raise ValueError(value)
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    config = json.load(source, object_pairs_hook=Object, parse_constant=invalid_constant)
+if not isinstance(config, Object):
+    raise ValueError("expected one config object")
+for key, log in config:
+    if key.casefold() != "log" or log is None:
+        continue
+    if not isinstance(log, Object):
+        raise ValueError("invalid log settings")
+    for name, path in log:
+        if name.casefold() not in ("access", "error") or path in (None, "", "none"):
+            continue
+        if not isinstance(path, str) or "\0" in path:
+            raise ValueError("invalid log path")
+        print(json.dumps(path))
+PY
+    then
+        error "核心缺失，无法核对日志设置。请先将现有配置修正为单个有效 JSON 对象后重试。"
+        return 1
+    fi
+}
+
+validate_retained_file_logs() {
+    local paths entry path account workdir='' has_log
+    if [[ ! -f "$XRAY_BIN" ]]; then
+        paths=$(repair_log_paths "$1") || return 1
+    else
+        if [[ -f "$1" ]] && has_log=$(jq -cs '
+            if length != 1 or (.[0] | type) != "object" then error("expected one config object") else .[0] end
+            | any(keys_unsorted[]; ascii_downcase == "log")' "$1" 2>/dev/null); then
+            [[ "$has_log" == true ]] || return 0
+        elif [[ "${2:-}" != allow_comments || ! -f "$1" ]]; then
+            error "现有配置必须是单个 JSON 对象，未继续操作。"
+            return 1
+        fi
+        # Dump original bytes to retain Xray's duplicate-key semantics; it opens no logs.
+        if ! paths=$(env -u xray.location.confdir -u XRAY_LOCATION_CONFDIR -u xray.json.strict -u XRAY_JSON_STRICT \
+            "$XRAY_BIN" run -dump -config "$1" 2>/dev/null | jq -cs '
+            if length != 1 or (.[0] | type) != "object" then error("expected one config object") else .[0] end
+            | (.log // {})
+            | if ((.logLevel // "") | ascii_downcase) == "none" then empty else (.access, .error) end
+            | select(. != null and . != "" and . != "none")
+            | if type != "string" or index("\u0000") != null then error("invalid log path") else . end
+            ' 2>/dev/null); then
+            error "无法读取现有 Xray 配置中的日志设置，未继续操作。"
+            return 1
+        fi
+    fi
+    [[ -n "$paths" ]] || return 0
+    account=$(service_account) || { error "无法确定 Xray 服务用户及主组，未继续操作。"; return 1; }
+    while IFS= read -r entry; do
+        IFS= read -r -d '' path < <(jq -j '., "\u0000"' <<< "$entry") || return 1
+        if [[ "$path" != /* && -z "$workdir" ]]; then
+            if ! workdir=$(systemctl show -p WorkingDirectory xray 2>/dev/null) ||
+               [[ "$workdir" != WorkingDirectory=* || "$workdir" == *$'\n'* ]]; then
+                error "无法读取 Xray 服务工作目录，未继续操作。"
+                return 1
+            fi
+            workdir=${workdir#WorkingDirectory=}; workdir=${workdir:-/}
+            [[ "$workdir" != '~' ]] || workdir=$(getent passwd "${account%:*}" | cut -d: -f6)
+            if [[ "$workdir" != /* ]]; then error "无法确定 Xray 服务工作目录，未继续操作。"; return 1; fi
+        fi
+        # Check ordinary files or a creatable name as the service user/group.
+        # Do not open or create logs, or try to emulate a custom unit sandbox.
+        # shellcheck disable=SC2016 # The child shell expands its own arguments.
+        if ! setpriv --reuid "${account%:*}" --regid "${account#*:}" --clear-groups --no-new-privs -- bash -c '
+            path=$1
+            [[ "$path" == /* ]] || path=${2%/}/$path
+            if [[ -e "$path" || -L "$path" ]]; then
+                [[ -w "$path" && ( -f "$path" || "$path" -ef /dev/null ) ]]
+            else
+                dir=${path%/*}; dir=${dir:-/}
+                [[ "$path" != */ && -d "$dir" && -w "$dir" && -x "$dir" ]]
+            fi
+            ' bash "$path" "$workdir"; then
+            error "Xray 日志目标不可写：$path。请修复日志目录或服务用户权限后重试；未继续操作。"
+            return 1
+        fi
+    done <<< "$paths"
 }
 
 update_xray() {
     local expected="$1" installed
     [ -f /etc/systemd/system/xray.service ] || { error "主服务文件缺失，请先恢复 /etc/systemd/system/xray.service。"; return 1; }
     validate_install_paths || return 1
-    validate_existing_config || return 1
-    begin_install_snapshot || { error "无法创建更新回滚快照。"; return 1; }
+    begin_install_snapshot update || { error "无法准备更新回滚快照。"; return 1; }
     # --without-geodata: 官方 install 默认已含 geodata 下载，与下方
-    # install-geodata 重复；统一由 install-geodata 负责。
-    if ! run_official_installer install --version "v$expected" --without-geodata --no-update-service; then
+    # install-geodata 重复；也不让官方脚本改动快照之外的日志文件。
+    if ! run_official_installer install --version "v$expected" --without-geodata --without-logfiles --no-update-service; then
         error "Xray 更新失败，正在回滚。"
     elif ! installed=$(current_xray_version) || [ "$installed" != "$expected" ]; then
         error "未能确认已安装 Xray v$expected，正在回滚。"
@@ -1077,11 +1177,11 @@ install_selected() {
             fi
         done
     fi
-    begin_install_snapshot || { error "无法创建安装回滚快照。"; return 1; }
+    begin_install_snapshot reinstall || { error "无法准备安装回滚快照。"; return 1; }
     print_step 1 "$total" "正在安装 / 更新 Xray 核心..."
     # --without-geodata: 官方 install 默认已含 geodata 下载，与下方
-    # install-geodata 重复；统一由 install-geodata 负责。
-    run_official_installer install --without-geodata "${service_args[@]}" || { error "Xray 核心安装失败。"; abort_install; return 1; }
+    # install-geodata 重复；也不让官方脚本改动快照之外的日志文件。
+    run_official_installer install --without-geodata --without-logfiles "${service_args[@]}" || { error "Xray 核心安装失败。"; abort_install; return 1; }
     print_step 2 "$total" "正在更新 GeoIP 和 GeoSite 数据..."
     run_official_installer install-geodata || { error "Geo 数据更新失败。"; abort_install; return 1; }
     print_step 3 "$total" "正在生成 VLESS Encryption 密钥材料..."
