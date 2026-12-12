@@ -2,12 +2,12 @@
 # ==============================================================================
 # Xray VLESS Encryption 极简一键安装脚本
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.12.04
+# 版本: v26.12.13
 # ==============================================================================
 
 set -euo pipefail
 
-SCRIPT_VERSION="v26.12.04"
+SCRIPT_VERSION="v26.12.13"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
 XRAY_INSTALL_URL="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -68,21 +68,24 @@ require_root_and_dependencies() {
     elif command -v dnf >/dev/null 2>&1; then pm=dnf
     elif command -v yum >/dev/null 2>&1; then pm=yum
     else error "仅支持 apt、dnf 或 yum 系统。"; exit 1; fi
-    if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1 || ! command -v sha256sum >/dev/null 2>&1 || ! command -v pgrep >/dev/null 2>&1 || ! command -v ss >/dev/null 2>&1; then
+    local tool missing
+    local -a tools=(curl jq sha256sum pgrep ss setpriv openssl)
+    for tool in "${tools[@]}"; do
+        command -v "$tool" >/dev/null 2>&1 && continue
         info "正在安装依赖与进程、端口检查工具..."
         if [ "$pm" = apt ]; then
             if ! apt-get -o DPkg::Lock::Timeout=600 update ||
-               ! apt-get -o DPkg::Lock::Timeout=600 install -y curl jq coreutils procps iproute2; then
+               ! apt-get -o DPkg::Lock::Timeout=600 install -y curl jq coreutils util-linux procps iproute2 openssl; then
                 error "APT 依赖安装失败。"; return 1
             fi
         else
-            "$pm" install -y curl jq coreutils procps-ng iproute || { error "依赖安装失败。"; return 1; }
+            "$pm" install -y curl jq coreutils util-linux procps-ng iproute openssl || { error "依赖安装失败。"; return 1; }
         fi
-    fi
-    if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1 || ! command -v sha256sum >/dev/null 2>&1 || ! command -v pgrep >/dev/null 2>&1 || ! command -v ss >/dev/null 2>&1; then
-        error "依赖安装失败，请检查 curl、jq、sha256sum、pgrep 和 ss。"
-        exit 1
-    fi
+        for missing in "${tools[@]}"; do
+            command -v "$missing" >/dev/null 2>&1 || { error "依赖安装失败，请检查 $missing。"; return 1; }
+        done
+        break
+    done
 }
 
 # 0=占用，1=空闲，2=无法确认。
@@ -237,9 +240,13 @@ latest_xray_version() {
     printf '%s\n' "$tag"
 }
 
+xray_executable() {
+    [[ -f "$XRAY_BIN" && ! -L "$XRAY_BIN" && -x "$XRAY_BIN" ]]
+}
+
 current_xray_version() {
     local output version
-    [ -x "$XRAY_BIN" ] || return 1
+    xray_executable || return 1
     output=$("$XRAY_BIN" version 2>/dev/null) || return 1
     version=$(awk 'NR==1 {if ($1 == "Xray") print $2; exit}' <<< "$output")
     version=${version#v}
@@ -259,7 +266,7 @@ extract_vlessenc_value() {
 }
 
 validate_encryption_token() {
-    local token="$1" expected_rtt="$2" prefix mode rtt segment normalized padding bytes valid_key=false
+    local token="$1" expected_rtt="$2" prefix mode rtt segment valid_key=false
     local -a fields
 
     [[ "$token" != *$'\n'* && "$token" != *. ]] || return 1
@@ -277,22 +284,77 @@ validate_encryption_token() {
         if [ "${#segment}" -lt 20 ]; then
             continue
         fi
-        normalized=$(printf '%s' "$segment" | tr '_-' '/+')
-        padding=$(( (4 - ${#normalized} % 4) % 4 ))
-        normalized+=$(printf '%*s' "$padding" '' | tr ' ' '=')
-        bytes=$(printf '%s' "$normalized" | base64 -d 2>/dev/null | wc -c) || return 1
-        if [ "$expected_rtt" = 600s ]; then
-            [[ "$bytes" = 32 || "$bytes" = 64 ]] || return 1
-        else
-            [[ "$bytes" = 32 || "$bytes" = 1184 ]] || return 1
-        fi
+        # Unpadded base64url: check both the length and unused low bits.
+        case ${#segment} in
+            43) [[ $segment == *[AEIMQUYcgkosw048] ]] || return 1 ;;
+            86) [[ $rtt != 0rtt && $segment == *[AQgw] ]] || return 1 ;;
+            1579) [[ $rtt == 0rtt && $segment == *[AEIMQUYcgkosw048] ]] || return 1 ;;
+            *) return 1 ;;
+        esac
         valid_key=true
     done
     [ "$valid_key" = true ]
 }
 
+derive_public_key() {
+    # Feed PKCS#8 DER on stdin; never put private material in process arguments.
+    local header size padding='='
+    case $1 in
+        x25519) header='\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x6e\x04\x22\x04\x20'; size=32 ;;
+        mlkem768) header='\x30\x54\x02\x01\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x04\x02\x04\x42\x80\x40'; size=1184; padding='==' ;;
+        mldsa65) header='\x30\x34\x02\x01\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x12\x04\x22\x80\x20'; size=1952 ;;
+        *) return 1 ;;
+    esac
+    { printf '%b' "$header" && printf '%s%s' "$2" "$padding" | tr '_-' '/+' | base64 -d; } |
+        openssl pkey -inform DER -passin pass: -pubout -outform DER 2>/dev/null |
+        tail -c "$size" | base64 -w0 | tr '/+' '_-' | tr -d '='
+}
+
+match_mlkem_key() {
+    local derived version
+    version=$(openssl version) || return 1
+    if [[ $version =~ ^OpenSSL[[:space:]](1\.1\.1|3\.[0-4]\.) ]]; then
+        # Before OpenSSL 3.5 only check the FIPS 203 key identifier:
+        # rho = SHA3-512(d || 0x03)[:32], the last 32 bytes of ek.
+        derived=$({ printf '%s==' "$1" | tr '_-' '/+' | base64 -d | head -c 32 && printf '\003'; } |
+            openssl dgst -sha3-512 -binary | head -c 32 | base64 -w0 | tr '/+' '_-') || return 1
+        [[ ${#derived} == 44 && $derived == "${2:1536}=" ]]
+    else
+        derived=$(derive_public_key mlkem768 "$1") || return 1
+        [[ $derived == "$2" ]]
+    fi
+}
+
+validate_encryption_pair() {
+    local decryption="$1" encryption="$2" timing private public derived i=3
+    local -a server client
+    IFS=. read -r -a server <<< "$decryption"
+    IFS=. read -r -a client <<< "$encryption"
+    timing=${server[2]:-}
+    [[ "$timing" =~ ^[0-9]+(-[0-9]+)?s?$ ]] &&
+        validate_encryption_token "$decryption" "$timing" &&
+        validate_encryption_token "$encryption" 0rtt &&
+        [[ "${server[1]}" == "${client[1]}" ]] && xray_executable || return 1
+
+    # Padding may differ by direction; authentication keys must match in order.
+    while (( i < ${#client[@]} && ${#client[i]} < 20 )); do (( ++i )); done
+    for private in "${server[@]:3}"; do
+        (( ${#private} >= 20 )) || continue
+        public=${client[i]:-}
+        if [[ ${#private} == 43 ]]; then
+            derived=$(derive_public_key x25519 "$private") || return 1
+            [[ ${#public} == 43 && $public == "$derived" ]] || return 1
+        else
+            [[ ${#public} == 1579 ]] && match_mlkem_key "$private" "$public" || return 1
+        fi
+        (( ++i ))
+    done
+    (( i == ${#client[@]} ))
+}
+
 generate_encryption_pair() {
     local out section decryption encryption
+    xray_executable || { error "Xray 核心缺失、路径异常或不可执行。"; return 1; }
     out=$("$XRAY_BIN" vlessenc 2>/dev/null) || { error "生成 VLESS Encryption 配置失败。"; return 1; }
     [ -n "$out" ] || { error "生成 VLESS Encryption 配置失败。"; return 1; }
     if [ "$AUTH_MODE" = mlkem768 ]; then section="Authentication: ML-KEM-768, Post-Quantum"; else section="Authentication: X25519, not Post-Quantum"; fi
@@ -309,16 +371,12 @@ generate_encryption_pair() {
 }
 
 validate_reality_key() {
-    local key="$1" normalized padding bytes
-    [[ "$key" =~ ^[A-Za-z0-9_-]+$ ]] || return 1
-    normalized=$(printf '%s' "$key" | tr '_-' '/+')
-    padding=$(( (4 - ${#normalized} % 4) % 4 )); normalized+=$(printf '%*s' "$padding" '' | tr ' ' '=')
-    bytes=$(printf '%s' "$normalized" | base64 -d 2>/dev/null | wc -c) || return 1
-    [ "$bytes" = 32 ]
+    [[ $1 =~ ^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$ ]]
 }
 
 generate_reality_keys() {
     local out private public
+    xray_executable || { error "Xray 核心缺失、路径异常或不可执行。"; return 1; }
     out=$("$XRAY_BIN" x25519 2>/dev/null) || { error "生成 REALITY 密钥对失败。"; return 1; }
     private=$(awk '/^(PrivateKey:|Private key:)/ {print $NF; exit}' <<< "$out")
     public=$(awk '/^(Password|PublicKey:|Public key:)/ {print $NF; exit}' <<< "$out")
@@ -342,7 +400,9 @@ write_config() {
             error "配置或客户端信息不是普通文件，未写入：$path"; return 1
         fi
     done
-    validate_encryption_token "$encryption" 0rtt || return 1
+    validate_encryption_pair "$decryption" "$encryption" || {
+        error "VLESS Encryption 服务端与客户端密钥无效或不匹配，未修改配置。"; return 1
+    }
     if [ "$mode" = reality ]; then
         validate_reality_key "$private" && validate_reality_key "$public" && valid_sni "$sni" && valid_short_id "$short_id" || return 1
     fi
@@ -355,12 +415,16 @@ write_config() {
     tmp=$(mktemp "${XRAY_CONFIG}.tmp.XXXXXX.json") || return 1
     STAGED_FILES+=("$tmp")
     chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
-    if [ "$mode" = reality ]; then
-        jq -n --argjson port "$port" --arg uuid "$uuid" --arg decryption "$decryption" --arg private "$private" --arg sni "$sni" --arg sid "$short_id" '
-          {log:{loglevel:"warning"},inbounds:[{listen:"::",port:$port,protocol:"vless",settings:{users:[{id:$uuid,flow:"xtls-rprx-vision"}],decryption:$decryption},streamSettings:{method:"raw",security:"reality",realitySettings:{show:false,target:($sni+":443"),xver:0,serverNames:[$sni],privateKey:$private,shortIds:[$sid]}}}],outbounds:[{protocol:"freedom",settings:{},streamSettings:{sockopt:{domainStrategy:"UseIPv4v6"}}}]}' > "$tmp" || { rm -f "$tmp"; return 1; }
-    else
-        jq -n --argjson port "$port" --arg uuid "$uuid" --arg decryption "$decryption" '
-          {log:{loglevel:"warning"},inbounds:[{listen:"::",port:$port,protocol:"vless",settings:{users:[{id:$uuid,flow:"xtls-rprx-vision"}],decryption:$decryption},streamSettings:{method:"raw",security:"none"}}],outbounds:[{protocol:"freedom",settings:{},streamSettings:{sockopt:{domainStrategy:"UseIPv4v6"}}}]}' > "$tmp" || { rm -f "$tmp"; return 1; }
+    if ! printf '%s\n' "$uuid" "$decryption" "$private" "$sni" "$short_id" |
+        jq -Rne --argjson port "$port" --arg mode "$mode" '
+          [inputs] as [$uuid, $decryption, $private, $sni, $sid] |
+          {log:{loglevel:"warning"},inbounds:[{listen:"::",port:$port,protocol:"vless",
+            settings:{users:[{id:$uuid,flow:"xtls-rprx-vision"}],decryption:$decryption},
+            streamSettings:(if $mode == "reality" then {method:"raw",security:"reality",
+              realitySettings:{show:false,target:($sni+":443"),xver:0,serverNames:[$sni],privateKey:$private,shortIds:[$sid]}}
+              else {method:"raw",security:"none"} end)}],
+            outbounds:[{protocol:"freedom",settings:{},streamSettings:{sockopt:{domainStrategy:"UseIPv4v6"}}}]}' > "$tmp"; then
+        rm -f "$tmp"; return 1
     fi
     if [ "$preserve" = true ]; then
         if ! jq -se 'length == 1 and (.[0] | type == "object" and (.inbounds | type == "array" and length > 0))' "$XRAY_CONFIG" >/dev/null; then
@@ -424,11 +488,11 @@ write_config() {
     test_log=$(mktemp) || { rm -f "$tmp"; return 1; }
     STAGED_FILES+=("$test_log")
     chmod 600 "$test_log" || { rm -f "$tmp" "$test_log"; return 1; }
-    if ! "$XRAY_BIN" run -test -config "$tmp" >"$test_log" 2>&1; then
+    chown "$account" "$tmp" || { rm -f "$tmp"; return 1; }
+    if ! test_xray_config "$tmp" "$account" >"$test_log" 2>&1; then
         error "Xray 配置校验失败，未替换现有配置。"; sed -n '1,40p' "$test_log" >&2 || true; rm -f "$tmp" "$test_log"; return 1
     fi
     rm -f "$test_log"
-    chown "$account" "$tmp" || { rm -f "$tmp"; return 1; }
     snapshot=$(mktemp -d /tmp/xray-rollback.XXXXXX) || { rm -f "$tmp"; return 1; }
     STAGED_FILES+=("$snapshot")
     if ! chmod 700 "$snapshot" ||
@@ -521,22 +585,25 @@ cache_public_ip() {
 }
 
 public_ip() {
-    local ip endpoint cache_file="/usr/local/etc/xray/.public-ip" expired
+    local ip endpoint cache_file="/usr/local/etc/xray/.public-ip" expired required="${1:-}"
     # 缓存 1 天；不读取链接，不把失败请求的残缺输出当成地址。
     if [ -f "$cache_file" ] && [ ! -L "$cache_file" ] &&
        expired=$(find "$cache_file" -mmin +1440 2>/dev/null) && [ -z "$expired" ]; then
         ip=$(<"$cache_file")
-        if valid_ipv4 "$ip" || { [[ "$ip" = \[*\] ]] && valid_ipv6 "${ip:1:${#ip}-2}"; }; then
+        if { [[ "$required" != 6 ]] && valid_ipv4 "$ip"; } ||
+           { [[ "$required" != 4 && "$ip" = \[*\] ]] && valid_ipv6 "${ip:1:${#ip}-2}"; }; then
             printf '%s\n' "$ip"; return
         fi
     fi
     for endpoint in https://api-ipv4.ip.sb/ip https://api.ipify.org https://ip.seeip.org; do
+        [[ "$required" != 6 ]] || break
         if ip=$(curl -4fs --max-time 5 "$endpoint" 2>/dev/null) && valid_ipv4 "$ip"; then
             cache_public_ip "$ip" "$cache_file"
             printf '%s\n' "$ip"; return
         fi
     done
     for endpoint in https://api-ipv6.ip.sb/ip https://api64.ipify.org; do
+        [[ "$required" != 4 ]] || break
         if ip=$(curl -6fs --max-time 5 "$endpoint" 2>/dev/null) && valid_ipv6 "$ip"; then
             cache_public_ip "[$ip]" "$cache_file"
             printf '[%s]\n' "$ip"; return
@@ -561,8 +628,18 @@ link_config() {
        reality: .streamSettings.realitySettings}' "$XRAY_CONFIG" 2>/dev/null
 }
 
+reality_verify_key() {
+    local seed verify
+    seed=$(jq -r '.reality.mldsa65Seed // empty' <<< "$1") || return 1
+    [[ -n $seed ]] || return 0
+    validate_reality_key "$seed" || { error "ML-DSA-65 种子无效。"; return 1; }
+    verify=$(derive_public_key mldsa65 "$seed") || { error "导出 ML-DSA-65 验证公钥需要支持该算法的 OpenSSL 3.5+。"; return 1; }
+    [[ "$verify" =~ ^[A-Za-z0-9_-]{2602}[AEIMQUYcgkosw048]$ ]] || { error "无法推导 ML-DSA-65 验证公钥。"; return 1; }
+    printf '%s' "$verify"
+}
+
 show_subscription() {
-    local cfg address uuid port encryption security public sni sid link title seed verify="" keys
+    local cfg address uuid port encryption security public sni sid link title verify
     if [ ! -f "$XRAY_CONFIG" ] || [ ! -f "$ENCRYPTION_INFO" ]; then
         error "缺少配置或客户端信息。"
         return 1
@@ -574,12 +651,21 @@ show_subscription() {
     uuid=$(jq -r '.uuid' <<< "$cfg") || return 1
     port=$(jq -r '.port' <<< "$cfg") || return 1
     encryption=$(<"$ENCRYPTION_INFO") || return 1
-    if ! valid_port "$port" || ! valid_uuid "$uuid" || ! validate_encryption_token "$encryption" 0rtt; then
-        error "客户端加密信息或配置参数无效，未生成订阅链接。"; return 1
+    local decryption
+    decryption=$(jq -r '.decryption' <<< "$cfg") || return 1
+    if ! valid_port "$port" || ! valid_uuid "$uuid" || ! validate_encryption_pair "$decryption" "$encryption"; then
+        error "客户端加密信息或配置参数无效，或与服务端不匹配，未生成订阅链接。"; return 1
     fi
-    address=$(public_ip) || { error "无法获取公网 IP，无法生成订阅链接。"; return 1; }
-    if [[ "$address" = \[*\] ]] && ! jq -e '.listen | contains(":")' <<< "$cfg" >/dev/null; then
-        error "公网地址为 IPv6，但入站监听不支持 IPv6，未生成订阅。"; return 1
+    local listen required=''
+    listen=$(jq -r '.listen' <<< "$cfg") || return 1
+    case "$listen" in
+        ::|'') ;;
+        *:*) required=6 ;;
+        *) required=4 ;;
+    esac
+    if ! address=$(public_ip "$required") ||
+       [[ ( "$required" == 4 && "$address" == *:* ) || ( "$required" == 6 && "$address" != *:* ) ]]; then
+        error "无法获取与入站监听匹配的公网 IP，未生成订阅。"; return 1
     fi
     security=$(jq -r '.security' <<< "$cfg") || return 1
     if [ "$security" = reality ]; then
@@ -588,8 +674,7 @@ show_subscription() {
         local private derived
         private=$(jq -r '.reality.privateKey // empty' <<< "$cfg") || return 1
         validate_reality_key "$private" || { error "REALITY 私钥无效，未生成订阅。"; return 1; }
-        keys=$("$XRAY_BIN" x25519 -i "$private") || return 1
-        derived=$(awk '/^(Password|PublicKey:|Public key:)/ {print $NF; exit}' <<< "$keys")
+        derived=$(derive_public_key x25519 "$private") || { error "无法推导 REALITY 公钥。"; return 1; }
         if ! validate_reality_key "$derived" || [ "$derived" != "$public" ]; then
             error "REALITY 客户端公钥与配置私钥不对应，请先修改配置修复。"; return 1
         fi
@@ -601,13 +686,7 @@ show_subscription() {
             (.reality.shortIds | map(ascii_downcase) | index($sid | ascii_downcase)) != null' <<< "$cfg" >/dev/null; then
             error "REALITY 客户端 SNI 或 Short ID 与配置不一致。"; return 1
         fi
-        seed=$(jq -r '.reality.mldsa65Seed // empty' <<< "$cfg") || return 1
-        if [ -n "$seed" ]; then
-            validate_reality_key "$seed" || { error "ML-DSA-65 种子无效。"; return 1; }
-            keys=$("$XRAY_BIN" mldsa65 -i "$seed") || return 1
-            verify=$(awk '/^Verify:/ {print $2}' <<< "$keys")
-            [[ "$verify" =~ ^[A-Za-z0-9_-]{2602}[AEIMQUYcgkosw048]$ ]] || { error "无法推导 ML-DSA-65 验证公钥。"; return 1; }
-        fi
+        verify=$(reality_verify_key "$cfg") || return 1
         title="$(hostname) VLESS-E-REALITY"
         link="vless://${uuid}@${address}:${port}?encryption=$(uri_encode "$encryption")&security=reality&sni=$(uri_encode "$sni")&sid=$(uri_encode "$sid")&fp=chrome&pbk=$(uri_encode "$public")&flow=xtls-rprx-vision&type=tcp#$(uri_encode "$title")"
         if [ -n "$verify" ]; then link="${link%%#*}&pqv=${verify}#${link#*#}"; fi
@@ -653,12 +732,12 @@ prompt_default() {
 
 xray_status_line() {
     local version mode cfg
-    if [ ! -x "$XRAY_BIN" ]; then
-        cecho "$C_RED" " Xray 状态: 未安装" 1
+    if ! xray_executable; then
+        if [[ -e "$XRAY_BIN" || -L "$XRAY_BIN" ]]; then cecho "$C_RED" " Xray 状态: 核心路径异常" 1
+        else cecho "$C_RED" " Xray 状态: 未安装" 1; fi
         return
     fi
-    version=$("$XRAY_BIN" version 2>/dev/null | awk 'NR==1{print $2}' || true)
-    version=${version:-未知}
+    version=$(current_xray_version) || version=未知
     local state_text state_color
     if systemctl is-active --quiet xray 2>/dev/null; then
         state_text="运行中"; state_color="$C_GREEN"
@@ -734,7 +813,7 @@ uninstall_xray() {
         return 0
     fi
     echo
-    cecho "$C_YELLOW" "  即将卸载 Xray，并使用官方 --purge 清除 Xray 的全部配置和文件。"
+    cecho "$C_YELLOW" "  即将卸载 Xray，清除 Xray 的全部配置和日志。"
     cecho "$C_YELLOW" "  这不仅限于本脚本生成的文件；成功后还会删除本脚本，操作不可恢复。"
     read -r -p "  确定继续？[y/N]: " confirm || { error "读取确认失败，已取消卸载。"; return 2; }
     if [[ ! "$confirm" =~ ^[yY]$ ]]; then info "已取消卸载。"; return 0; fi
@@ -748,7 +827,8 @@ uninstall_xray() {
     if [[ -f "$XRAY_BIN" && -d "$(dirname "$XRAY_CONFIG")" &&
           -f /etc/systemd/system/xray.service && -f /etc/systemd/system/xray@.service &&
           -d /etc/systemd/system/xray.service.d && -d /etc/systemd/system/xray@.service.d ]]; then
-        if ! run_official_installer remove --purge; then error "Xray 卸载失败。"; return 1; fi
+        # 官方 --purge 会删除共享的 logrotate@ 模板，配置和日志由下方清理。
+        if ! run_official_installer remove; then error "Xray 卸载失败。"; return 1; fi
     else
         info "安装文件不完整，仅清理残留。"
     fi
@@ -767,7 +847,7 @@ uninstall_xray() {
         error "仍检测到 Xray 文件或服务，请使用菜单 5 查看日志。"
         return 1
     fi
-    # 官方 --purge 不会删除本脚本及脚本生成在 /root 下的文件。
+
     if [ -f "${0:-}" ] && ! rm -f -- "$0"; then
         error "本脚本删除失败，请手动删除 $0"; return 1
     fi
@@ -833,7 +913,7 @@ rollback_config() {
     if [ -f "$ROLLBACK_DIR/encryption.info" ]; then restore_file "$ROLLBACK_DIR/encryption.info" "$ENCRYPTION_INFO" || failed=true; else rm -f "$ENCRYPTION_INFO" || failed=true; fi
     if [ -f "$ROLLBACK_DIR/reality.info" ]; then restore_file "$ROLLBACK_DIR/reality.info" "$REALITY_INFO" || failed=true; else rm -f "$REALITY_INFO" || failed=true; fi
     if [ -f "$ROLLBACK_DIR/subscription.info" ]; then restore_file "$ROLLBACK_DIR/subscription.info" "$SUBSCRIPTION_INFO" || failed=true; else rm -f "$SUBSCRIPTION_INFO" || failed=true; fi
-    if [ -f "$XRAY_CONFIG" ] && ! "$XRAY_BIN" run -test -config "$XRAY_CONFIG" >/dev/null 2>&1; then failed=true; fi
+    if [ -f "$XRAY_CONFIG" ] && ! test_xray_config "$XRAY_CONFIG" >/dev/null 2>&1; then failed=true; fi
     if [ "$failed" = true ]; then
         error "配置回滚失败，请手动恢复；快照保留在 $ROLLBACK_DIR"
         return 1
@@ -1035,6 +1115,30 @@ PY
     fi
 }
 
+service_workdir() {
+    local workdir
+    if ! workdir=$(systemctl show -p WorkingDirectory xray 2>/dev/null) ||
+       [[ "$workdir" != WorkingDirectory=* || "$workdir" == *$'\n'* ]]; then
+        error "无法读取 Xray 服务工作目录。"; return 1
+    fi
+    workdir=${workdir#WorkingDirectory=}; workdir=${workdir:-/}
+    [[ "$workdir" != '~' ]] || workdir=$(getent passwd "$1" | cut -d: -f6) || return 1
+    [[ "$workdir" == /* ]] || { error "无法确定 Xray 服务工作目录。"; return 1; }
+    printf '%s\n' "$workdir"
+}
+
+# run -test opens configured logs (0600), even before the service starts.
+test_xray_config() {
+    local account="${2:-}" workdir
+    xray_executable || return 1
+    [[ -n "$account" ]] || account=$(service_account) || return 1
+    workdir=$(service_workdir "${account%:*}") || return 1
+    # shellcheck disable=SC2016 # Change directory after switching credentials.
+    setpriv --reuid "${account%:*}" --regid "${account#*:}" --clear-groups --no-new-privs -- \
+        env -u xray.location.confdir -u XRAY_LOCATION_CONFDIR -u xray.json.strict -u XRAY_JSON_STRICT \
+        bash -c 'cd -P -- "$1" && exec "$2" run -test -config "$3"' bash "$workdir" "$XRAY_BIN" "$1"
+}
+
 validate_retained_file_logs() {
     local paths entry path account workdir='' has_log
     if [[ ! -f "$XRAY_BIN" ]]; then
@@ -1048,6 +1152,7 @@ validate_retained_file_logs() {
             error "现有配置必须是单个 JSON 对象，未继续操作。"
             return 1
         fi
+        xray_executable || { error "Xray 核心缺失、路径异常或不可执行。"; return 1; }
         # Dump original bytes to retain Xray's duplicate-key semantics; it opens no logs.
         if ! paths=$(env -u xray.location.confdir -u XRAY_LOCATION_CONFDIR -u xray.json.strict -u XRAY_JSON_STRICT \
             "$XRAY_BIN" run -dump -config "$1" 2>/dev/null | jq -cs '
@@ -1066,14 +1171,7 @@ validate_retained_file_logs() {
     while IFS= read -r entry; do
         IFS= read -r -d '' path < <(jq -j '., "\u0000"' <<< "$entry") || return 1
         if [[ "$path" != /* && -z "$workdir" ]]; then
-            if ! workdir=$(systemctl show -p WorkingDirectory xray 2>/dev/null) ||
-               [[ "$workdir" != WorkingDirectory=* || "$workdir" == *$'\n'* ]]; then
-                error "无法读取 Xray 服务工作目录，未继续操作。"
-                return 1
-            fi
-            workdir=${workdir#WorkingDirectory=}; workdir=${workdir:-/}
-            [[ "$workdir" != '~' ]] || workdir=$(getent passwd "${account%:*}" | cut -d: -f6)
-            if [[ "$workdir" != /* ]]; then error "无法确定 Xray 服务工作目录，未继续操作。"; return 1; fi
+            workdir=$(service_workdir "${account%:*}") || return 1
         fi
         # Check ordinary files or a creatable name as the service user/group.
         # Do not open or create logs, or try to emulate a custom unit sandbox.
@@ -1107,7 +1205,7 @@ update_xray() {
         error "未能确认已安装 Xray v$expected，正在回滚。"
     elif ! run_official_installer install-geodata; then
         error "GeoIP/GeoSite 更新失败，正在回滚。"
-    elif ! "$XRAY_BIN" run -test -config "$XRAY_CONFIG"; then
+    elif ! test_xray_config "$XRAY_CONFIG"; then
         error "新核心无法加载现有配置，正在回滚。"
     elif ! restore_enablement; then
         error "恢复 Xray 启用状态失败，正在回滚。"
@@ -1222,7 +1320,7 @@ interactive_install() {
     case "$choice" in 1) mode=encryption;; 2) mode=reality;; *) error "无效选项。"; return 1;; esac
     read -r -p " -> 请输入端口 [1-65535] (默认: $(prompt_default 443)): " port || { error "读取端口失败。"; return 2; }; port=${port:-443}; valid_port "$port" || { error "端口无效。"; return 1; }
     if [ "$port" != "$(current_port)" ]; then check_port "$port" || return 1; fi
-    read -r -p " -> 请输入UUID (留空将自动生成): " uuid || { error "读取 UUID 失败。"; return 2; }; uuid=${uuid:-$("$XRAY_BIN" uuid 2>/dev/null || cat /proc/sys/kernel/random/uuid)}; valid_uuid "$uuid" || { error "UUID 格式无效。"; return 1; }
+    read -r -p " -> 请输入UUID (留空将自动生成): " uuid || { error "读取 UUID 失败。"; return 2; }; uuid=${uuid:-$(cat /proc/sys/kernel/random/uuid)}; valid_uuid "$uuid" || { error "UUID 格式无效。"; return 1; }
     if [ "$mode" = reality ]; then
         info "SNI 目标须从服务器可达、支持 TLS 1.3（443）；无需自有域名或证书。"
         read -r -p " -> 请输入REALITY SNI域名 (默认: $(prompt_default www.sega.com)): " sni || { error "读取 SNI 失败。"; return 2; }; sni=${sni:-www.sega.com}; valid_sni "$sni" || { error "SNI 格式无效。"; return 1; }
@@ -1290,9 +1388,10 @@ modify_config() {
             sni=$(jq -r '.reality.serverNames[0] // empty' <<< "$cfg") || return 1
             sid=$(jq -r '.reality.shortIds[0] // empty' <<< "$cfg") || return 1
             validate_reality_key "$private" || { error "现有 REALITY 私钥无效，未修改配置。"; return 1; }
-            keys=$("$XRAY_BIN" x25519 -i "$private") || return 1
-            public=$(awk '/^(Password|PublicKey:|Public key:)/ {print $NF; exit}' <<< "$keys")
+            xray_executable || { error "Xray 核心缺失、路径异常或不可执行。"; return 1; }
+            public=$(derive_public_key x25519 "$private") || { error "无法推导 REALITY 公钥。"; return 1; }
             validate_reality_key "$public" || { error "无法推导 REALITY 公钥。"; return 1; }
+            reality_verify_key "$cfg" >/dev/null || return 1
         else
             sni="www.sega.com"
         fi

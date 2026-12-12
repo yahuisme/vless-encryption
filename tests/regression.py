@@ -63,6 +63,9 @@ printf '00000000-0000-4000-8000-000000000000\\n' > "$RUN/proc/sys/kernel/random/
     names=list(dict.fromkeys(names+['valid_ipv4']))
    if any(n in names for n in ('write_config','modify_config','begin_install_snapshot','restore_install_snapshot','uninstall_xray')) and 'xray_active_state()' in SRC:
     names=list(dict.fromkeys(names+['xray_active_state']))
+   names=list(dict.fromkeys(names+['xray_executable','test_xray_config','service_workdir']))
+   if any(n in names for n in ('show_subscription','write_config','modify_config','validate_encryption_pair')):
+    names=list(dict.fromkeys(names+['validate_encryption_pair','validate_encryption_token','valid_appearance','derive_public_key','match_mlkem_key','reality_verify_key']))
    parts=[]
    for n in names:
     text=extract(n)
@@ -73,9 +76,35 @@ printf '00000000-0000-4000-8000-000000000000\\n' > "$RUN/proc/sys/kernel/random/
    # disabled units; new scope/query-failure cases provide their own property.
    if 'UnitFileState' not in body:
     body=body.replace('systemctl() {','systemctl() { if [[ "$*" = "show -p UnitFileState xray" ]]; then printf "UnitFileState=disabled\\n"; return 0; fi;')
+   if 'WorkingDirectory' not in body:
+    text+='\nservice_workdir() { printf "%s" "$RUN"; }\n'
+   if 'service_account' not in names or ('update_xray' in names and 'show -p User' not in body):
+    text+='\nservice_account() { printf "%s:%s" "$(id -u)" "$(id -g)"; }\n'
    f=pathlib.Path(d)/'fixture.sh';f.write_text(setup+text+'\n'+body)
    o=subprocess.run(['bash',str(f)],cwd=d,text=True,capture_output=True,env={**os.environ,'TMPDIR':d},timeout=120 if 'run_official_installer' in names else 15)
    self.assertEqual(o.returncode,0,o.stdout+o.stderr);return o
+ @unittest.skipUnless(os.environ.get('XRAY_TEST_BINARY'), 'set XRAY_TEST_BINARY for native log checks')
+ def test_native_check_uses_service_log_context(self):
+  self.run_case(['test_xray_config'],r'''
+# The core opens logs during -test. Keep the user's private TMPDIR ancestors private.
+chmod 711 .; mkdir work extra
+cp "$XRAY_TEST_BINARY" core-check; chmod 755 core-check; ln core-check work/core-check
+user=$(id -un); group=$(id -gn)
+if [[ $EUID == 0 ]]; then user=nobody; group=$(id -gn nobody); fi
+command chown "$user:$group" work
+printf '{"log":{"access":"access.log"}}' > work/config.json
+chmod 644 work/config.json
+printf 'invalid' > extra/broken.json
+export XRAY_LOCATION_CONFDIR="$PWD/extra"
+service_account() { printf '%s:%s' "$user" "$group"; }
+systemctl() { [[ "$*" == *WorkingDirectory* ]] && echo WorkingDirectory=/proc/self/cwd/work; }
+XRAY_BIN=/proc/self/cwd/core-check
+test_xray_config /proc/self/cwd/config.json || exit 81
+[[ ! -e access.log && $(stat -c %u:%g:%a work/access.log) == "$(id -u "$user"):$(id -g "$user"):600" ]]
+printf 'invalid' > work/config.json
+if test_xray_config /proc/self/cwd/config.json; then exit 82; fi
+''')
+
  def test_mainpid_without_modern_value_flag(self):
   self.run_case(['xray_main_pid'],r'''
 systemctl() { [[ "$*" != *--value* ]] || return 1; printf 'MainPID=12\n'; }
@@ -130,6 +159,8 @@ mkdir -p "$RUN/etc"
 printf 'bad@host/path\n' > "$RUN/etc/.public-ip"
 curl() { if [[ "$*" = -4* ]]; then printf '203.0.113.7'; else return 1; fi; }
 [[ $(public_ip) = 203.0.113.7 ]]
+curl() { [[ "$*" == -6* ]] || { touch wrong-family; return 1; }; printf '2001:db8::8'; }
+[[ $(public_ip 6) == '[2001:db8::8]' && ! -e wrong-family ]]
 printf '001.2.3.4\n' > "$RUN/etc/.public-ip"
 curl() { if [[ "$*" = -4* ]]; then printf '999999999999999999999.1.1.1'; else printf '2001:db8::7'; fi; }
 [[ $(public_ip) = '[2001:db8::7]' ]]
@@ -233,7 +264,7 @@ if normalize_official_writes official; then exit 81; fi
 ''')
  def test_preserved_config_rejects_multiple_json_documents(self):
   self.run_case(['write_config'],r'''
-validate_encryption_token() { :; }; service_account() { printf '%s:%s' "$(id -u)" "$(id -g)"; }
+validate_encryption_pair() { :; }; service_account() { printf '%s:%s' "$(id -u)" "$(id -g)"; }
 printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 printf '%s\n' '{"inbounds":[{"port":443,"settings":{"users":[{"id":"old"}]}}]}' '{}' > "$XRAY_CONFIG"
 cp "$XRAY_CONFIG" original
@@ -243,7 +274,7 @@ cmp original "$XRAY_CONFIG"
 ''')
  def test_preserved_inbound_port_conflict_rejected(self):
   self.run_case(['write_config'],r'''
-validate_encryption_token() { :; }; service_account() { printf '%s:%s' "$(id -u)" "$(id -g)"; }
+validate_encryption_pair() { :; }; service_account() { printf '%s:%s' "$(id -u)" "$(id -g)"; }
 printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 printf '%s' '{"inbounds":[{"port":443,"settings":{"users":[{"id":"old"}]}},{"port":"8000-9000","protocol":"socks"}]}' > "$XRAY_CONFIG"
 cp "$XRAY_CONFIG" original
@@ -253,7 +284,7 @@ cmp original "$XRAY_CONFIG"
 ''')
  def test_current_schema_and_legacy_migration(self):
   self.run_case(['write_config'],r'''
-validate_encryption_token() { :; }; validate_reality_key() { :; }; valid_sni() { :; }; valid_short_id() { :; }
+validate_encryption_pair() { :; }; validate_reality_key() { :; }; valid_sni() { :; }; valid_short_id() { :; }
 service_account() { printf '%s:%s\n' "$(id -u)" "$(id -g)"; }
 printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 printf '%s' '{"inbounds":[{"settings":{"clients":[{"id":"old"},{"id":"extra"}]},"streamSettings":{"network":"tcp","tcpSettings":{"header":{"type":"none"}},"security":"reality","realitySettings":{"dest":"old.example:443","serverNames":["old.example"],"shortIds":["aa","bb"]}}}],"dns":{"servers":["1.1.1.1"]}}' > "$XRAY_CONFIG"
@@ -272,7 +303,7 @@ pair=$(generate_encryption_pair); enc=${pair#*|}
 printf '%s\n' "$enc" > "$ENCRYPTION_INFO"
 public_ip() { printf '[2001:db8::7]'; }
 for field in users clients; do
- jq -n --arg field "$field" '{inbounds:[{protocol:"vless",port:443,settings:{($field):[{id:"00000000-0000-4000-8000-000000000000",flow:"xtls-rprx-vision"}],decryption:"old"}}]}' > "$XRAY_CONFIG"
+ jq -R --arg field "$field" '{inbounds:[{protocol:"vless",port:443,settings:{($field):[{id:"00000000-0000-4000-8000-000000000000",flow:"xtls-rprx-vision"}],decryption:.}}]}' <<< "${pair%%|*}" > "$XRAY_CONFIG"
  show_subscription || exit 81
  [[ $(cat "$SUBSCRIPTION_INFO") = 'vless://00000000-0000-4000-8000-000000000000@[2001:db8::7]:443?'* ]]
  [[ $(cat "$SUBSCRIPTION_INFO") = *'type=tcp'* ]]
@@ -281,7 +312,7 @@ done
  def test_subscription_uses_effective_flow(self):
   self.run_case(['show_subscription','valid_port','valid_uuid','uri_encode'],r'''
 printf enc > "$ENCRYPTION_INFO"
-validate_encryption_token() { :; }; public_ip() { printf 192.0.2.1; }
+validate_encryption_pair() { :; }; public_ip() { printf 192.0.2.1; }
 for field in clients users; do
  for flow in absent empty explicit override; do
   jq -n --arg field "$field" --arg flow "$flow" '
@@ -310,7 +341,7 @@ pair=$(generate_encryption_pair); enc=${pair#*|}; printf '%s\n' "$enc" > "$ENCRY
 keys=$("$XRAY_BIN" mldsa65); seed=$(awk '/^Seed:/ {print $2}' <<< "$keys"); verify=$(awk '/^Verify:/ {print $2}' <<< "$keys")
 xkeys=$("$XRAY_BIN" x25519); private=$(awk '/^PrivateKey:/ {print $2}' <<< "$xkeys"); public=$(awk '/^Password/ {print $NF}' <<< "$xkeys")
 printf '%s|www.example.com|aa\n' "$public" > "$REALITY_INFO"
-jq -n --arg seed "$seed" --arg private "$private" '{inbounds:[{protocol:"vless",port:443,settings:{users:[{id:"00000000-0000-4000-8000-000000000000",flow:"xtls-rprx-vision"}],decryption:"old"},streamSettings:{security:"reality",realitySettings:{privateKey:$private,mldsa65Seed:$seed,serverNames:["www.example.com"],shortIds:["aa"]}}}]}' > "$XRAY_CONFIG"
+printf '%s\n' "${pair%%|*}" "$seed" "$private" | jq -Rn '[inputs] as [$dec,$seed,$private] | {inbounds:[{protocol:"vless",port:443,settings:{users:[{id:"00000000-0000-4000-8000-000000000000",flow:"xtls-rprx-vision"}],decryption:$dec},streamSettings:{security:"reality",realitySettings:{privateKey:$private,mldsa65Seed:$seed,serverNames:["www.example.com"],shortIds:["aa"]}}}]}' > "$XRAY_CONFIG"
 public_ip() { printf '203.0.113.7'; }
 show_subscription || exit 81
 [[ $(cat "$SUBSCRIPTION_INFO") = *"&pqv=$verify"* ]]
@@ -484,7 +515,7 @@ STATE=$ACTIVE
 printf '{}' > "$XRAY_CONFIG"
 printf enc > "$ENCRYPTION_INFO"
 printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
-validate_encryption_token() { :; }
+validate_encryption_pair() { :; }
 service_account() { printf '%s:%s' "$(id -u)" "$(id -g)"; }
 systemctl() {
  case "$1" in
@@ -606,6 +637,8 @@ esac
   names=['install_selected','update_xray','begin_install_snapshot','clear_install_snapshot']
   self.run_case(names,r'''
 CONFIG=$XRAY_CONFIG; LOG_ACTIVE_STATE=active
+# This fixture tests preflight; the separate native test covers -test log creation.
+test_xray_config() { :; }
 mkdir "$RUN/system"; printf UNIT > "$RUN/system/xray.service"
 printf '#!/bin/sh\nif [ "$2" = -dump ]; then exec "%s" "$@"; fi\nprintf "Xray 26.11.9 (fixture)\\n"\n' "$XRAY_TEST_BINARY" > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 systemctl() {
@@ -743,7 +776,7 @@ printf '#!/bin/sh\nexit 0\n# old\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 printf '{}' > "$XRAY_CONFIG"; printf ORIGINAL > "$SUBSCRIPTION_INFO"; chmod 600 "$SUBSCRIPTION_INFO"
 systemctl() { if [[ "$1" = show ]]; then printf 'ActiveState=active\n'; fi; }
 run_official_installer() { :; }
-generate_encryption_pair() { printf 'dec|enc'; }; validate_encryption_token() { :; }
+generate_encryption_pair() { printf 'dec|enc'; }; validate_encryption_pair() { :; }
 service_account() { printf '%s:%s' "$(id -u)" "$(id -g)"; }
 '''
   self.run_case(names,setup+r'''
@@ -931,6 +964,7 @@ require_root_and_dependencies
 [[ -f ready ]]
 ''')
   self.assertIn('procps',o.stdout)
+  self.assertIn('openssl',o.stdout)
  def test_noninteractive_no_args_never_installs_dependencies(self):
   self.run_case(['main'],r'''
 require_root_and_dependencies() { touch dependencies; }
@@ -940,7 +974,7 @@ if (main) < /dev/null; then exit 81; else [[ $? = 2 ]]; fi
 ''')
  def test_service_query_failure_does_not_commit_or_clean_up(self):
   self.run_case(['write_config','begin_install_snapshot','restore_install_snapshot'],r'''
-validate_encryption_token() { :; }; service_account() { printf '%s:%s' "$(id -u)" "$(id -g)"; }
+validate_encryption_pair() { :; }; service_account() { printf '%s:%s' "$(id -u)" "$(id -g)"; }
 printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 printf '{}' > "$XRAY_CONFIG"; printf ORIGINAL > "$SUBSCRIPTION_INFO"
 systemctl() {
@@ -1006,7 +1040,7 @@ modify_config || true
 ''')
  def test_config_change_invalidates_old_link_and_rollback_restores_it(self):
   self.run_case(['write_config','rollback_config','clear_rollback'],r'''
-validate_encryption_token() { :; }; service_account() { id -u | tr '\n' ':'; id -g; }
+validate_encryption_pair() { :; }; service_account() { id -u | tr '\n' ':'; id -g; }
 printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 printf '{}' > "$XRAY_CONFIG"; printf ORIGINAL > "$SUBSCRIPTION_INFO"
 write_config 443 uuid dec enc encryption || exit 82
@@ -1016,7 +1050,7 @@ rollback_config || exit 83
 ''')
  def test_config_write_never_moves_client_info_into_directory(self):
   self.run_case(['write_config','rollback_config','clear_rollback'],r'''
-validate_encryption_token() { :; }; service_account() { printf '%s:%s' "$(id -u)" "$(id -g)"; }
+validate_encryption_pair() { :; }; service_account() { printf '%s:%s' "$(id -u)" "$(id -g)"; }
 printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 printf '{}' > "$XRAY_CONFIG"; printf ORIGINAL > "$SUBSCRIPTION_INFO"
 mkdir "$ENCRYPTION_INFO"
@@ -1029,7 +1063,7 @@ if write_config 443 uuid dec enc encryption; then exit 81; fi
 printf '%s' '{"inbounds":[{"protocol":"vless","port":443,"settings":{"users":[{"id":"00000000-0000-4000-8000-000000000000","flow":"xtls-rprx-vision"}],"decryption":"old"},"streamSettings":{"method":"raw","security":"none"}}]}' > "$XRAY_CONFIG"
 cp "$XRAY_CONFIG" valid.json
 printf enc > "$ENCRYPTION_INFO"
-validate_encryption_token() { :; }; public_ip() { printf 192.0.2.1; }
+validate_encryption_pair() { :; }; public_ip() { printf 192.0.2.1; }
 show_subscription || exit 82
 cp "$SUBSCRIPTION_INFO" original
 for change in '.inbounds[0].streamSettings.security="tls"' '.inbounds[0].streamSettings.method="ws"' '.inbounds[0].settings.users[0].flow=""' '.inbounds[0].protocol="trojan"' '., .' ; do
@@ -1077,7 +1111,7 @@ main_menu
 ''')
  def test_config_write_preserves_existing_directory_permissions(self):
   self.run_case(['write_config','clear_rollback'],r'''
-validate_encryption_token() { :; }; service_account() { printf '%s:%s' "$(id -u)" "$(id -g)"; }
+validate_encryption_pair() { :; }; service_account() { printf '%s:%s' "$(id -u)" "$(id -g)"; }
 printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 mkdir -m 750 "$RUN/config-dir"; XRAY_CONFIG="$RUN/config-dir/config.json"
 write_config 443 uuid dec enc encryption || exit 82
@@ -1091,7 +1125,7 @@ clear_rollback
  def test_config_recovery_blocks_new_write(self):
   self.run_case(['write_config'],r'''
 ROLLBACK_DIR="$RUN/pending"; mkdir -p "$ROLLBACK_DIR"
-validate_encryption_token() { :; }; service_account() { printf '%s:%s\n' "$(id -u)" "$(id -g)"; }
+validate_encryption_pair() { :; }; service_account() { printf '%s:%s\n' "$(id -u)" "$(id -g)"; }
 printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 if write_config 443 uuid dec enc encryption; then exit 81; fi
 [[ "$ROLLBACK_DIR" = "$RUN/pending" && ! -e "$XRAY_CONFIG" ]]
@@ -1124,10 +1158,16 @@ restore_install_snapshot
   self.run_case(['show_subscription','valid_port','valid_uuid','uri_encode'],r'''
 printf '%s' '{"inbounds":[{"protocol":"vless","listen":"0.0.0.0","port":443,"settings":{"users":[{"id":"00000000-0000-4000-8000-000000000000","flow":"xtls-rprx-vision"}],"decryption":"old"}}]}' > "$XRAY_CONFIG"
 printf enc > "$ENCRYPTION_INFO"; printf ORIGINAL > "$SUBSCRIPTION_INFO"
-validate_encryption_token() { :; }
+validate_encryption_pair() { :; }
 public_ip() { printf '[2001:db8::7]'; }
 if show_subscription; then exit 81; fi
 [[ $(< "$SUBSCRIPTION_INFO") = ORIGINAL ]]
+jq '.inbounds[0].listen="2001:db8::42"' "$XRAY_CONFIG" > v6; mv v6 "$XRAY_CONFIG"
+public_ip() { printf 192.0.2.1; }
+if show_subscription; then exit 82; fi
+[[ $(< "$SUBSCRIPTION_INFO") = ORIGINAL ]]
+public_ip() { [[ "$1" == 6 ]] && printf '[2001:db8::7]'; }
+show_subscription >/dev/null || exit 83
 ''')
  def test_invalid_subscription_rejected(self):
   o=self.run_case(['show_subscription','validate_encryption_token','valid_appearance','valid_port','valid_uuid','uri_encode'],r'''
@@ -1140,7 +1180,7 @@ if show_subscription; then exit 81; fi
   self.assertIn('客户端加密信息或配置参数无效',o.stderr)
  def test_target_sync(self):
   self.run_case(['write_config'],r'''
-validate_encryption_token() { :; }; validate_reality_key() { :; }; valid_sni() { :; }; valid_short_id() { :; }
+validate_encryption_pair() { :; }; validate_reality_key() { :; }; valid_sni() { :; }; valid_short_id() { :; }
 service_account() { printf '%s:%s\n' "$(id -u)" "$(id -g)"; }
 printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 printf '%s' '{"inbounds":[{"settings":{"clients":[{"id":"old"}]},"streamSettings":{"security":"reality","realitySettings":{"target":"old.example:443","dest":"old.example:443","serverNames":["old.example"]}}}]}' > "$XRAY_CONFIG"
@@ -1234,7 +1274,7 @@ done
   names=['write_config','on_exit','restore_install_snapshot','rollback_config','clear_install_snapshot','clear_rollback']
   traps='\n'.join(re.findall(r'^trap .* (?:EXIT|INT|TERM)$', SRC, re.M))
   self.run_case(names,r'''
-validate_encryption_token() { :; }; service_account() { printf '%s:%s' "$(id -u)" "$(id -g)"; }
+validate_encryption_pair() { :; }; service_account() { printf '%s:%s' "$(id -u)" "$(id -g)"; }
 printf '{}' > "$XRAY_CONFIG"; printf OLD > "$ENCRYPTION_INFO"
 printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 (
@@ -1252,7 +1292,7 @@ if compgen -G "$XRAY_CONFIG.tmp.*" >/dev/null; then exit 82; fi
 XRAY_BIN="$XRAY_TEST_BINARY"
 pair=$(generate_encryption_pair); printf '%s\n' "${pair#*|}" > "$ENCRYPTION_INFO"
 keys=$(generate_reality_keys); IFS='|' read -r private public <<< "$keys"
-jq -n --arg private "$private" '{inbounds:[{protocol:"vless",port:443,settings:{users:[{id:"00000000-0000-4000-8000-000000000000",flow:"xtls-rprx-vision"}],decryption:"old"},streamSettings:{security:"reality",realitySettings:{privateKey:$private,serverNames:["www.example.com"],shortIds:["aa"]}}}]}' > "$XRAY_CONFIG"
+printf '%s\n' "${pair%%|*}" "$private" | jq -Rn '[inputs] as [$dec,$private] | {inbounds:[{protocol:"vless",port:443,settings:{users:[{id:"00000000-0000-4000-8000-000000000000",flow:"xtls-rprx-vision"}],decryption:$dec},streamSettings:{security:"reality",realitySettings:{privateKey:$private,serverNames:["www.example.com"],shortIds:["aa"]}}}]}' > "$XRAY_CONFIG"
 printf '%s|www.example.com|aa\n' "$public" > "$REALITY_INFO"
 public_ip() { printf '203.0.113.7'; }
 show_subscription || exit 81
@@ -1261,6 +1301,73 @@ keys=$(generate_reality_keys); IFS='|' read -r _ wrong <<< "$keys"
 printf '%s|www.example.com|aa\n' "$wrong" > "$REALITY_INFO"
 if show_subscription; then exit 82; fi
 cmp original "$SUBSCRIPTION_INFO"
+''')
+ @unittest.skipUnless(os.environ.get('XRAY_TEST_BINARY'), 'set XRAY_TEST_BINARY for key checks')
+ def test_mismatched_encryption_never_replaces_link(self):
+  self.run_case(['show_subscription','valid_port','valid_uuid','uri_encode','generate_encryption_pair','extract_vlessenc_value'],r'''
+XRAY_BIN="$XRAY_TEST_BINARY"
+public_ip() { printf 192.0.2.1; }
+for AUTH_MODE in x25519 mlkem768; do
+ pair=$(generate_encryption_pair); other=$(generate_encryption_pair)
+ jq -R '{inbounds:[{protocol:"vless",port:443,settings:{users:[{id:"00000000-0000-4000-8000-000000000000",flow:"xtls-rprx-vision"}],decryption:.}}]}' <<< "${pair%%|*}" > "$XRAY_CONFIG"
+ enc=${pair#*|}; printf '%s' "$enc" > "$ENCRYPTION_INFO"
+ show_subscription >/dev/null || exit 81
+ [[ -s "$SUBSCRIPTION_INFO" ]] || exit 82
+ cp "$SUBSCRIPTION_INFO" saved
+ for wrong in "${other#*|}" "${enc/native/random}" "${previous:-${other#*|}}"; do
+  printf '%s' "$wrong" > "$ENCRYPTION_INFO"
+  if show_subscription >/dev/null; then exit 83; fi
+  cmp saved "$SUBSCRIPTION_INFO"
+ done
+ previous=$enc
+ jq '.inbounds[0].settings.decryption |= sub("600s";"300-900s")' "$XRAY_CONFIG" > updated
+ mv updated "$XRAY_CONFIG"
+ printf '%s' "$enc" > "$ENCRYPTION_INFO"
+ "$XRAY_BIN" run -test -config "$XRAY_CONFIG" >/dev/null 2>&1 || exit 84
+ show_subscription >/dev/null || { echo "rejected retained $AUTH_MODE timing"; exit 85; }
+ cmp saved "$SUBSCRIPTION_INFO"
+done
+''')
+ @unittest.skipUnless(os.environ.get('XRAY_TEST_BINARY'), 'set XRAY_TEST_BINARY for key checks')
+ def test_private_keys_stay_out_of_arguments(self):
+  self.run_case(['generate_encryption_pair','extract_vlessenc_value','generate_reality_keys','validate_reality_key','valid_sni','valid_short_id','write_config','clear_rollback','show_subscription','valid_port','valid_uuid','uri_encode'],r'''
+public_ip() { printf 192.0.2.1; }
+printf '%s\n' '#!/bin/sh' 'if [ "${2:-}" = -i ]; then touch leaked; exit 91; fi' 'exec "$XRAY_TEST_BINARY" "$@"' > "$XRAY_BIN"
+chmod +x "$XRAY_BIN"
+for AUTH_MODE in x25519 mlkem768; do
+ pair=$(generate_encryption_pair); IFS='|' read -r dec enc <<< "$pair"
+ keys=$(generate_reality_keys); IFS='|' read -r secret pub <<< "$keys"
+ jq() {
+  if [[ "$*" == *"$dec"* || "$*" == *"$secret"* ]]; then touch leaked; return 92; fi
+  command jq "$@"
+ }
+ write_config 443 00000000-0000-4000-8000-000000000000 "$dec" "$enc" reality "$secret" "$pub" www.example.com aa || { [[ ! -e leaked ]] || echo 'secret argument'; exit 81; }
+ clear_rollback
+ show_subscription >/dev/null || exit 82
+ [[ ! -e leaked && -s "$SUBSCRIPTION_INFO" ]]
+done
+''')
+ @unittest.skipUnless(os.environ.get('XRAY_TEST_BINARY'), 'set XRAY_TEST_BINARY for key checks')
+ def test_mlkem_legacy_identifier_and_derivation_failure(self):
+  self.run_case(['validate_encryption_pair','generate_encryption_pair','extract_vlessenc_value'],r'''
+XRAY_BIN="$XRAY_TEST_BINARY"
+pair=$(generate_encryption_pair); other=$(generate_encryption_pair)
+openssl() {
+ case $1 in version) printf 'OpenSSL %s' "$version_stub";; dgst) command openssl "$@";; *) return 71;; esac
+}
+for version_stub in 1.1.1w 3.0.16 3.4.1; do
+ validate_encryption_pair "${pair%%|*}" "${pair#*|}" || exit 81
+ if validate_encryption_pair "${pair%%|*}" "${other#*|}"; then exit 82; fi
+done
+version_stub=3.5.0
+if validate_encryption_pair "${pair%%|*}" "${pair#*|}"; then exit 83; fi
+''')
+ def test_linked_core_not_executed_by_status_or_version(self):
+  self.run_case(['xray_status_line','current_xray_version'],r'''
+printf '#!/bin/sh\ntouch executed\necho Xray 1.2.3\n' > foreign; chmod +x foreign; ln -s foreign "$XRAY_BIN"
+xray_status_line
+if current_xray_version; then exit 81; fi
+[[ ! -e executed ]]
 ''')
  def test_keys_reject_noncanonical_base64url(self):
   self.run_case(['validate_reality_key','validate_encryption_token','valid_appearance'],r'''
@@ -1473,6 +1580,20 @@ PY
 done
 ''')
   self.assertNotIn('PrivateKey:',o.stdout)
+ @unittest.skipUnless(os.environ.get('XRAY_TEST_BINARY'), 'set XRAY_TEST_BINARY for key checks')
+ def test_retained_seed_requires_safe_export_before_modify(self):
+  self.run_case(['modify_config','valid_port','valid_uuid','valid_sni','valid_short_id','validate_reality_key','generate_reality_keys'],r'''
+XRAY_BIN="$XRAY_TEST_BINARY"
+keys=$(generate_reality_keys)
+printf '%s\n' "${keys%%|*}" | jq -R '{inbounds:[{protocol:"vless",port:443,settings:{users:[{id:"00000000-0000-4000-8000-000000000000",flow:"xtls-rprx-vision"}],decryption:"existing"},streamSettings:{security:"reality",realitySettings:{privateKey:.,mldsa65Seed:.,serverNames:["www.example.com"],shortIds:["aa"]}}}]}' > "$XRAY_CONFIG"
+printf existing > "$ENCRYPTION_INFO"; printf original > "$SUBSCRIPTION_INFO"
+section_title() { :; }; menu_item() { :; }; prompt_default() { :; }
+derive_public_key() { if [[ $1 == mldsa65 ]]; then touch blocked; return 1; fi; printf '%s' "${keys_public}"; }
+keys_public=${keys#*|}
+write_config() { touch written; return 1; }
+if modify_config <<< $'1\n\n\n\n\n'; then exit 81; fi
+[[ ! -e written && -e blocked && $(< "$SUBSCRIPTION_INFO") == original ]]
+''')
  def test_modify_refuses_unmanaged_or_multiple_config_objects_before_prompting(self):
   self.run_case(['modify_config'],r'''
 printf enc > "$ENCRYPTION_INFO"
@@ -1502,7 +1623,7 @@ update_xray 26.11.9 || exit 83
 ''')
  def test_staging_cleanup_failure_cannot_leave_live_config_unapplied(self):
   self.run_case(['write_config','rollback_config','clear_rollback'],r'''
-validate_encryption_token() { :; }; service_account() { printf '%s:%s' "$(id -u)" "$(id -g)"; }
+validate_encryption_pair() { :; }; service_account() { printf '%s:%s' "$(id -u)" "$(id -g)"; }
 printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 printf '{}' > "$XRAY_CONFIG"
 rm() {
@@ -1519,13 +1640,15 @@ clear_rollback || exit 83
 jq -e '.inbounds[0].port == 443' "$XRAY_CONFIG"
 ''')
  def test_uninstall_residue_shapes_and_private_selfdelete(self):
-  for shape in ('none','binary','config','main','template','dropin','dangling'):
+  for shape in ('none','complete','binary','config','main','template','dropin','dangling'):
    with self.subTest(shape=shape):
     self.run_case(['uninstall_xray','has_xray_residue','xray_pids','stop_xray_processes'], 'SHAPE='+shape+'\n'+r'''
 XRAY_CONFIG="$RUN/etc/config.json"
 mkdir -p "$RUN/system" "$RUN/etc"
 case "$SHAPE" in
  none) rmdir "$RUN/etc";;
+ complete) touch "$XRAY_BIN" "$XRAY_CONFIG" "$RUN/system/"{xray.service,xray@.service,logrotate@.timer,logrotate@.service}
+           mkdir "$RUN/system/"{xray.service.d,xray@.service.d};;
  binary) printf CORE > "$XRAY_BIN";;
  config) printf '{}' > "$XRAY_CONFIG";;
  main) printf UNIT > "$RUN/system/xray.service";;
@@ -1535,8 +1658,11 @@ case "$SHAPE" in
 esac
 systemctl() { case "$*" in *ActiveState*) printf 'ActiveState=inactive\n';; *) :;; esac; }
 pgrep() { return 1; }; read() { confirm=y; }
-run_official_installer() { exit 99; }
+run_official_installer() { [[ "$SHAPE" = complete && "$*" = remove ]] || exit 99; touch removed; }
 uninstall_xray || exit 81
+if [[ "$SHAPE" = complete ]]; then
+ [[ -e removed && -e system/logrotate@.service && -e system/logrotate@.timer && ! -d etc ]]
+fi
 [[ ! -e "$XRAY_BIN" && ! -L "$XRAY_BIN" && ! -e "$RUN/system/xray.service" && ! -e "$RUN/system/xray@.service" && ! -e "$RUN/system/xray.service.d" ]] || exit 82
 if [[ "$SHAPE" = none ]]; then [[ -f "$0" ]]; else [[ ! -e "$0" ]]; fi
 ''')

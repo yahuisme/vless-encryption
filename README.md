@@ -1,6 +1,6 @@
 # VLESS Encryption 一键安装脚本
 
-版本：`v26.12.04`
+版本：`v26.12.13`
 
 ## 使用
 
@@ -20,7 +20,7 @@ curl -fsSLo vless-encryption.sh https://raw.githubusercontent.com/yahuisme/vless
 
 再次运行 `bash vless-encryption.sh` 进入菜单。配置：`/usr/local/etc/xray/config.json`；链接：`/root/xray_vless_link.txt`（含凭据，请勿公开）；日志：`journalctl -u xray -f --no-pager`。
 
-重装或切换模式后须重新导入链接。
+重装或切换模式后须重新导入链接。脚本自动补装 OpenSSL；1.1.1 至 3.4 仅核对 ML-KEM 密钥对标识，完整公钥比对和导出现有 ML-DSA-65 验证公钥需支持相应算法的 OpenSSL 3.5+。
 
 **卸载会删除 Xray、配置、日志及客户端信息，也会删除本地安装脚本。输入 `y` 或 `Y` 确认，回车取消。**
 
