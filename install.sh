@@ -2,12 +2,12 @@
 # ==============================================================================
 # Xray VLESS Encryption 极简一键安装脚本
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.12.13
+# 版本: v26.12.14
 # ==============================================================================
 
 set -euo pipefail
 
-SCRIPT_VERSION="v26.12.13"
+SCRIPT_VERSION="v26.12.14"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
 XRAY_INSTALL_URL="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -52,12 +52,6 @@ success() { cecho "$C_GREEN" "[✔] $1" 2; }
 warning() { cecho "$C_YELLOW" "[⚠] $1" 2; }
 error() {
     cecho "$C_RED" "[✖] $1" 2
-    # xray-dual 同款：根据错误内容给出简单建议
-    case "$1" in
-        *"网络"*|*"下载"*) cecho "$C_YELLOW" "提示: 检查网络连接或更换DNS" 2 ;;
-        *"权限"*|*"root"*) cecho "$C_YELLOW" "提示: 请使用 sudo 运行脚本" 2 ;;
-        *"端口"*) cecho "$C_YELLOW" "提示: 尝试使用其他端口号" 2 ;;
-    esac
 }
 section_title() { cecho "$C_MAGENTA$C_BOLD" "◆ $1" 1; }
 
@@ -90,15 +84,14 @@ require_root_and_dependencies() {
 
 # 0=占用，1=空闲，2=无法确认。
 port_in_use() {
-    local port="$1" tcp udp listeners
-    if command -v ss >/dev/null 2>&1 &&
-       tcp=$(ss -H -ltn "sport = :$port" 2>/dev/null) &&
-       udp=$(ss -H -lun "sport = :$port" 2>/dev/null); then
-        [ -n "$tcp$udp" ]
+    local port="$1" listeners occupied
+    if listeners=$(ss -H -lntu "sport = :$port" 2>/dev/null); then
+        [[ -n $listeners ]]
         return
     fi
-    if command -v netstat >/dev/null 2>&1 && listeners=$(netstat -tuln 2>/dev/null); then
-        awk -v p=":$port" '$4 ~ p"$" {found=1} END {exit !found}' <<< "$listeners"
+    if listeners=$(netstat -tuln 2>/dev/null) &&
+       occupied=$(awk -v p=":$port" '$4 ~ p"$" {print "occupied"; exit}' <<< "$listeners"); then
+        [[ -n $occupied ]]
         return
     fi
     return 2
@@ -117,9 +110,9 @@ check_port() {
     fi
 }
 
-# 当前配置端口（用于同端口重装/修改时豁免占用检查）
+# 停服期间，旧配置的端口可能已被其他服务使用。
 current_port() {
-    [ -f "$XRAY_CONFIG" ] || return 0
+    [[ -f $XRAY_CONFIG ]] && [[ $(xray_active_state) == true ]] || return 0
     jq -r '.inbounds[0].port // empty' "$XRAY_CONFIG" 2>/dev/null || true
 }
 
@@ -738,8 +731,10 @@ xray_status_line() {
         return
     fi
     version=$(current_xray_version) || version=未知
-    local state_text state_color
-    if systemctl is-active --quiet xray 2>/dev/null; then
+    local state_text state_color active
+    if ! active=$(xray_active_state 2>/dev/null); then
+        state_text="状态未知"; state_color="$C_YELLOW"
+    elif [[ $active == true ]]; then
         state_text="运行中"; state_color="$C_GREEN"
     else
         state_text="未运行"; state_color="$C_YELLOW"
@@ -1454,7 +1449,7 @@ print_header() {
 }
 
 main_menu() {
-    local choice
+    local choice current_version latest_version
     while true; do
         print_header
         menu_item "$C_GREEN" "1." "安装 / 重装"
@@ -1476,11 +1471,9 @@ main_menu() {
         case "$choice" in
             1) interactive_install || true ;;
             2)
-                current_version=$(current_xray_version || true)
-                latest_version=$(latest_xray_version || true)
-                if [ -z "$current_version" ]; then
+                if ! current_version=$(current_xray_version) || [[ -z $current_version ]]; then
                     error "无法读取当前 Xray 版本，已取消更新。"
-                elif [ -z "$latest_version" ]; then
+                elif ! latest_version=$(latest_xray_version) || [[ -z $latest_version ]]; then
                     error "无法获取 Xray 最新版本，已取消更新。"
                 elif [ "$current_version" = "$latest_version" ]; then
                     success "Xray 已是最新版本（$current_version），无需更新。"

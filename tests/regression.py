@@ -939,6 +939,36 @@ restart_xray
 sleep() { touch changed; }
 if restart_xray; then exit 81; fi
 ''')
+ def test_netstat_parser_error_is_not_a_free_port(self):
+  self.run_case(['port_in_use','check_port'],r'''
+ss() { return 2; }; netstat() { printf 'tcp 0 0 :::443 :::* LISTEN\n'; }
+awk() { touch parsed; return 1; }
+if check_port 443 2>diagnostic; then exit 81; fi
+[[ -e parsed ]] && grep -q '无法查询' diagnostic || exit 82
+''')
+ def test_reinstall_exempts_only_an_active_service(self):
+  self.run_case(['main','valid_port','valid_uuid','valid_auth','valid_appearance','current_port','port_in_use','check_port','xray_active_state'],r'''
+REALITY_SHORT_ID_SET=false
+require_root_and_dependencies() { :; }; install_selected() { touch installed; }
+printf '{"inbounds":[{"port":443}]}' > "$XRAY_CONFIG"
+ss() { printf 'LISTEN 0 128 *:443 *:*\n'; }
+systemctl() { printf 'ActiveState=%s\n' "$reply"; }
+reply=inactive
+if main install; then exit 81; fi
+[[ ! -e installed ]] || exit 82
+reply=active; main install || exit 83
+[[ -e installed ]]
+''')
+ def test_menu_state_and_unavailable_version(self):
+  self.run_case(['xray_status_line','main_menu','current_xray_version','xray_active_state'],r'''
+color_enabled() { return 1; }; menu_item() { :; }; print_header() { :; }
+printf '#!/bin/sh\nexit 7\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
+systemctl() { printf 'ActiveState=inactive\n'; return 1; }
+xray_status_line > status; grep -q '状态未知' status
+latest_xray_version() { touch fetched; }
+main_menu <<< $'2\n\n0'
+[[ ! -e fetched ]]
+''')
  def test_port_fallback(self):
   self.run_case(['port_in_use','check_port'],r'''
 ss() { return 2; }; netstat() { return 0; }
