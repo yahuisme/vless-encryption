@@ -2,12 +2,12 @@
 # ==============================================================================
 # Xray VLESS Encryption 极简一键安装脚本
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.12.14
+# 版本: v26.12.17
 # ==============================================================================
 
 set -euo pipefail
 
-SCRIPT_VERSION="v26.12.14"
+SCRIPT_VERSION="v26.12.17"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
 XRAY_INSTALL_URL="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -433,12 +433,13 @@ write_config() {
             .settings.users = (.settings.clients // .settings.users) | del(.settings.clients) |
             .settings.users[0].id = $new[0].inbounds[0].settings.users[0].id |
             .streamSettings |= (
-              .method = (.method // .network // "raw") |
+              .method = (.method // .network // "raw" | ascii_downcase) |
               if .method == "tcp" then .method = "raw" else . end |
               if .rawSettings == null and .tcpSettings != null then .rawSettings = .tcpSettings else . end |
               del(.network, .tcpSettings)) |
             if $new[0].inbounds[0].streamSettings.security == "reality" then
-              if .streamSettings.security == "reality" then
+              if (.streamSettings.security // "" | ascii_downcase) == "reality" then
+                .streamSettings.security = "reality" |
                 .streamSettings.realitySettings |= (
                   .target = (.target // .dest) | del(.dest, .publicKey, .password) |
                   if .serverNames[0] != $new[0].inbounds[0].streamSettings.realitySettings.serverNames[0] then
@@ -450,7 +451,7 @@ write_config() {
                 .streamSettings = ((.streamSettings // {}) * $new[0].inbounds[0].streamSettings)
               end
             else
-              if .streamSettings.security == "reality" then
+              if (.streamSettings.security // "" | ascii_downcase) == "reality" then
                 .streamSettings |= (del(.realitySettings) | .security = "none")
               else . end
             end) |
@@ -472,7 +473,8 @@ write_config() {
     if ! jq -e '
         .inbounds[0].port as $port |
         all(.inbounds[1:][]; .port == null or
-            (.port | tostring | split(",") | all(.[];
+            (.port | tostring | split(",") |
+             all(.[] | gsub("^[[:space:]]+|[[:space:]]+$"; "") | select(length > 0);
                 split("-") | if length == 1 then (.[0] | tonumber) != $port
                 elif length == 2 then $port < (.[0] | tonumber) or $port > (.[1] | tonumber)
                 else error("invalid port range") end)))' "$tmp" >/dev/null; then
@@ -611,8 +613,8 @@ link_config() {
       select(.protocol == "vless") |
       (.settings.clients // .settings.users)[0] as $user |
       (if $user.flow == null or $user.flow == "" then .settings.flow else $user.flow end) as $flow |
-      (.streamSettings.method // .streamSettings.network // "raw") as $method |
-      (.streamSettings.security // "none") as $security |
+      (.streamSettings.method // .streamSettings.network // "raw" | ascii_downcase) as $method |
+      (.streamSettings.security // "" | ascii_downcase | if . == "" then "none" else . end) as $security |
       select(($method == "tcp" or $method == "raw") and
              ($security == "none" or $security == "reality") and
              $flow == "xtls-rprx-vision" and $user.id and .port and
@@ -1225,7 +1227,8 @@ xray_main_pid() {
     [[ "$pid" =~ ^MainPID=([1-9][0-9]*)$ ]] || return 1
     pid=${BASH_REMATCH[1]}
     exe=$(readlink "/proc/$pid/exe") || return 1
-    [[ "$exe" = "$XRAY_BIN" || "$exe" = "$XRAY_BIN (deleted)" ]] || return 1
+    # A removed executable still counts as a residual process, but cannot prove startup.
+    [[ "$exe" = "$XRAY_BIN" ]] || return 1
     printf '%s\n' "$pid"
 }
 

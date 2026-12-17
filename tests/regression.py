@@ -209,6 +209,66 @@ for expected in reality none; do
  [[ -z "$ROLLBACK_DIR" ]]
 done
 ''')
+ @unittest.skipUnless(os.environ.get('XRAY_TEST_BINARY'), 'set XRAY_TEST_BINARY to a verified official core')
+ def test_modify_accepts_native_port_list(self):
+  self.run_case(['write_config','modify_config','clear_rollback','valid_port','valid_uuid',
+                 'generate_encryption_pair','extract_vlessenc_value'],r'''
+XRAY_BIN="$XRAY_TEST_BINARY"
+section_title() { :; }; menu_item() { :; }; prompt_default() { :; }
+show_subscription() { :; }; check_port() { :; }
+read() {
+ if [[ "$*" != *' -p '* ]]; then builtin read "$@"; return; fi
+ case "${!#}" in choice) choice=1;; input) [[ "$*" != *新端口* ]] && input='' || input=$PORT;; esac
+}
+pair=$(generate_encryption_pair); IFS='|' read -r dec enc <<< "$pair"
+write_config 18443 00000000-0000-4000-8000-000000000000 "$dec" "$enc" encryption
+clear_rollback
+jq '.inbounds += [{protocol:"dokodemo-door",port:" , 9000-9001, , 9100, ",settings:{address:"127.0.0.1",port:80}}]' "$XRAY_CONFIG" > fixture.json
+mv fixture.json "$XRAY_CONFIG"
+test_xray_config "$XRAY_CONFIG" >/dev/null || exit 80
+cp "$XRAY_CONFIG" before
+for PORT in 9001 9100; do
+ if modify_config > /dev/null 2>diagnostic; then exit 81; fi
+ grep -q '端口与保留的入站冲突' diagnostic
+ cmp before "$XRAY_CONFIG"
+done
+PORT=18444
+modify_config > /dev/null || { echo 'native port list blocked nonconflicting edit'; exit 82; }
+jq -e --slurpfile before before '.inbounds[0].port == 18444 and .inbounds[1] == $before[0].inbounds[1]' "$XRAY_CONFIG" >/dev/null
+''')
+ @unittest.skipUnless(os.environ.get('XRAY_TEST_BINARY'), 'set XRAY_TEST_BINARY to a verified official core')
+ def test_modify_accepts_native_transport_and_security_aliases(self):
+  names=['write_config','modify_config','show_subscription','clear_rollback',
+         'valid_port','valid_uuid','valid_sni','valid_short_id','validate_reality_key','uri_encode',
+         'generate_encryption_pair','generate_reality_keys','extract_vlessenc_value']
+  self.run_case(names,r'''
+XRAY_BIN="$XRAY_TEST_BINARY"
+section_title() { :; }; menu_item() { :; }; prompt_default() { :; }
+public_ip() { printf 192.0.2.1; }
+read() {
+ if [[ "$*" != *' -p '* ]]; then builtin read "$@"; return; fi
+ case "${!#}" in choice) choice=$CHOICE;; input) input='';; esac
+}
+pair=$(generate_encryption_pair); IFS='|' read -r dec enc <<< "$pair"
+keys=$(generate_reality_keys); IFS='|' read -r private public <<< "$keys"
+write_config 18443 00000000-0000-4000-8000-000000000000 "$dec" "$enc" reality "$private" "$public" www.example.com aa
+clear_rollback
+jq '.inbounds[0].streamSettings |= (.method="TCP" | .network="grpc" | .security="ReALiTY")' "$XRAY_CONFIG" > fixture.json
+mv fixture.json "$XRAY_CONFIG"
+test_xray_config "$XRAY_CONFIG" >/dev/null || exit 83
+show_subscription >/dev/null || { echo 'native aliases blocked export'; exit 84; }
+cp "$SUBSCRIPTION_INFO" before
+CHOICE=1
+modify_config >/dev/null || exit 85
+cmp before "$SUBSCRIPTION_INFO"
+jq -e '.inbounds[0].streamSettings | .method == "raw" and .security == "reality"' "$XRAY_CONFIG" >/dev/null
+# Mixed-case REALITY must also be removed on a direct switch to Encryption.
+jq '.inbounds[0].streamSettings.security="ReALiTY"' "$XRAY_CONFIG" > fixture.json
+mv fixture.json "$XRAY_CONFIG"
+CHOICE=2
+modify_config >/dev/null || exit 86
+jq -e '.inbounds[0].streamSettings | .security == "none" and (has("realitySettings") | not)' "$XRAY_CONFIG" >/dev/null
+''')
  def test_public_ip_cache_and_write_failures(self):
   self.run_case(['public_ip','valid_ipv4','valid_ipv6'],r'''
 curl() { printf '203.0.113.9'; }
@@ -936,6 +996,9 @@ systemctl() { if [[ "$1" = show ]]; then if [[ -e changed ]]; then printf 'MainP
 readlink() { printf '%s' "$XRAY_BIN"; }
 sleep() { :; }
 restart_xray
+readlink() { printf '%s (deleted)' "$XRAY_BIN"; }
+if restart_xray; then echo 'obsolete executable passed restart check'; exit 80; fi
+readlink() { printf '%s' "$XRAY_BIN"; }
 sleep() { touch changed; }
 if restart_xray; then exit 81; fi
 ''')
