@@ -2,12 +2,12 @@
 # ==============================================================================
 # Xray VLESS Encryption 极简一键安装脚本
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.12.17
+# 版本: v26.12.18
 # ==============================================================================
 
 set -euo pipefail
 
-SCRIPT_VERSION="v26.12.17"
+SCRIPT_VERSION="v26.12.18"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
 XRAY_INSTALL_URL="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -682,13 +682,17 @@ show_subscription() {
             error "REALITY 客户端 SNI 或 Short ID 与配置不一致。"; return 1
         fi
         verify=$(reality_verify_key "$cfg") || return 1
-        title="$(hostname) VLESS-E-REALITY"
-        link="vless://${uuid}@${address}:${port}?encryption=$(uri_encode "$encryption")&security=reality&sni=$(uri_encode "$sni")&sid=$(uri_encode "$sid")&fp=chrome&pbk=$(uri_encode "$public")&flow=xtls-rprx-vision&type=tcp#$(uri_encode "$title")"
-        if [ -n "$verify" ]; then link="${link%%#*}&pqv=${verify}#${link#*#}"; fi
+        title=VLESS-E-REALITY
+        link="security=reality&sni=${sni}&sid=${sid}&fp=chrome&pbk=${public}${verify:+&pqv=$verify}&flow=xtls-rprx-vision&type=tcp"
     else
-        title="$(hostname) VLESS-E"
-        link="vless://${uuid}@${address}:${port}?encryption=$(uri_encode "$encryption")&flow=xtls-rprx-vision&type=tcp&security=none#$(uri_encode "$title")"
+        title=VLESS-E
+        link="flow=xtls-rprx-vision&type=tcp&security=none"
     fi
+    local host
+    host=$(hostname) || return 1
+    title=$(uri_encode "$host $title") || return 1
+    # Validated tokens use only URI-unreserved characters.
+    link="vless://${uuid}@${address}:${port}?encryption=${encryption}&${link}#${title}"
     local sub_tmp
     sub_tmp=$(mktemp "${SUBSCRIPTION_INFO}.tmp.XXXXXX") || return 1
     if ! chmod 600 "$sub_tmp" || ! printf '%s\n' "$link" > "$sub_tmp" || ! mv -Tf "$sub_tmp" "$SUBSCRIPTION_INFO"; then
@@ -1480,7 +1484,7 @@ main_menu() {
                     error "无法获取 Xray 最新版本，已取消更新。"
                 elif [ "$current_version" = "$latest_version" ]; then
                     success "Xray 已是最新版本（$current_version），无需更新。"
-                elif ! LC_ALL=C sort -CV <<< "${current_version/-/~}"$'\n'"${latest_version/-/~}"; then
+                elif ! LC_ALL=C sort -CV <<< "${current_version/-/\~}"$'\n'"${latest_version/-/\~}"; then
                     info "未能确认 v$latest_version 高于已安装的 v$current_version，保留现有版本。"
                 else
                     info "当前版本：$current_version，最新版本：$latest_version"

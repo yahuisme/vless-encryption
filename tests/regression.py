@@ -369,6 +369,20 @@ for field in users clients; do
  [[ $(cat "$SUBSCRIPTION_INFO") = *'type=tcp'* ]]
 done
 ''')
+ def test_subscription_preserves_link_on_label_failure(self):
+  self.run_case(['show_subscription','valid_port','valid_uuid','uri_encode'],r'''
+printf enc > "$ENCRYPTION_INFO"
+validate_encryption_pair() { :; }; public_ip() { printf 192.0.2.1; }
+printf '%s' '{"inbounds":[{"protocol":"vless","port":443,"settings":{"flow":"xtls-rprx-vision","decryption":"old","users":[{"id":"00000000-0000-4000-8000-000000000000"}]}}]}' > "$XRAY_CONFIG"
+hostname() { printf 'test node'; }
+show_subscription >/dev/null || exit 81
+grep -Fq '#test%20node%20VLESS-E' "$SUBSCRIPTION_INFO" || exit 82
+cp "$SUBSCRIPTION_INFO" before
+uri_encode() { printf partial; return 1; }
+if show_subscription >/dev/null; then exit 83; fi
+cmp before "$SUBSCRIPTION_INFO"
+''')
+
  def test_subscription_uses_effective_flow(self):
   self.run_case(['show_subscription','valid_port','valid_uuid','uri_encode'],r'''
 printf enc > "$ENCRYPTION_INFO"
@@ -873,12 +887,13 @@ if compgen -G "$RUN/snapshot-*" >/dev/null; then exit 82; fi
 ''')
  def test_menu_update_binds_selected_version_and_rejects_wrong_readback(self):
   names=['main_menu','current_xray_version','update_xray','begin_install_snapshot','restore_install_snapshot','clear_install_snapshot']
-  for behavior in ('older-release','same','match','no-op','wrong','failed-output','wrong-prefix'):
+  for behavior in ('older-release','same','match','prerelease','no-op','wrong','failed-output','wrong-prefix'):
    with self.subTest(behavior=behavior):
     self.run_case(names,'BEHAVIOR='+behavior+'\n'+r'''
 mkdir -p "$RUN/system"; printf UNIT > "$RUN/system/xray.service"
 printf '{}' > "$XRAY_CONFIG"
 printf '#!/bin/sh\ncase "$1" in version) printf "Xray 26.11.9 (fixture)\\n";; *) touch parser-called;; esac\n' > "$XRAY_BIN"
+if [[ $BEHAVIOR == prerelease ]]; then sed -i 's/26\.11\.9/26.11.10-rc.1/' "$XRAY_BIN"; fi
 chmod +x "$XRAY_BIN"; cp -p "$XRAY_BIN" original
 systemctl() { case "$*" in *ActiveState*) printf 'ActiveState=inactive\n';; *UnitFileState*) printf 'UnitFileState=disabled\n';; stop*|daemon-reload) :;; *) return 95;; esac; }
 print_header() { :; }; menu_item() { :; }; success() { printf '%s\n' "$*" >> success-log; }
@@ -891,7 +906,7 @@ run_official_installer() {
  printf '%s\n' "$*" >> helper-calls
  if [[ "$1" = install ]]; then
   case "$BEHAVIOR" in
-   match) version=26.11.10;; wrong) version=26.11.11;; no-op) return 0;;
+   match|prerelease) version=26.11.10;; wrong) version=26.11.11;; no-op) return 0;;
    failed-output|wrong-prefix) version=26.11.10;; *) return 95;;
   esac
   prefix=Xray; rc=0
@@ -905,7 +920,7 @@ main_menu
 case "$BEHAVIOR" in
  older-release|same)
   [[ ! -e helper-calls && ! -e parser-called ]] && cmp original "$XRAY_BIN" || { printf 'non-upgrade reached the helper\n'; exit 81; };;
- match)
+ match|prerelease)
   [[ $(<helper-calls) = $'install --version v26.11.10 --without-geodata --without-logfiles --no-update-service\ninstall-geodata' ]] || { printf 'selected tag was not passed to helper\n'; exit 82; }
   [[ -f version-probed && -f parser-called ]] && grep -q '更新完成' success-log || exit 83;;
  *)
