@@ -125,13 +125,24 @@ systemctl() {
 systemctl() { return 1; }
 if service_account; then exit 81; fi
 ''')
+ def test_unchanged_config_retains_subscription_and_skips_restart(self):
+  self.run_case(['modify_config','valid_port','valid_uuid','write_config','clear_rollback'],r'''
+section_title() { :; }; menu_item() { :; }; prompt_default() { :; }
+validate_encryption_pair() { :; }; test_xray_config() { :; }
+systemctl() { [[ "$*" = 'show -p ActiveState xray' ]] && printf 'ActiveState=active\n'; }
+restart_xray() { touch restarted; }; show_subscription() { touch exported; return 1; }
+write_config 443 00000000-0000-4000-8000-000000000000 old enc encryption || exit 91
+clear_rollback; ln "$XRAY_CONFIG" prior; printf old-link > "$SUBSCRIPTION_INFO"
+modify_config <<< $'1\n\n\n' || exit 92
+[[ prior -ef "$XRAY_CONFIG" && ! -e restarted && ! -e exported && $(<"$SUBSCRIPTION_INFO") == old-link && -z $ROLLBACK_DIR ]]
+''')
  def test_modify_preserves_stopped_service(self):
   self.run_case(['modify_config','valid_port','valid_uuid'],r'''
 printf '%s' '{"inbounds":[{"protocol":"vless","port":443,"settings":{"clients":[{"id":"00000000-0000-4000-8000-000000000000","flow":"xtls-rprx-vision"}],"decryption":"old"}}]}' > "$XRAY_CONFIG"
 printf enc > "$ENCRYPTION_INFO"
 section_title() { :; }; menu_item() { :; }; prompt_default() { :; }
 current_port() { printf 443; }
-read() { case "${!#}" in choice) choice=1;; input) input='';; esac; }
+read() { case "${!#}" in choice) choice=1;; input) input='';; *) builtin read "$@";; esac; }
 systemctl() { [[ "$1" != is-active ]] || return 1; if [[ "$1" = show ]]; then printf 'ActiveState=inactive\n'; fi; }
 write_config() { touch written; }
 restart_xray() { touch wrongly-started; }
@@ -145,7 +156,7 @@ printf '%s' '{"inbounds":[{"protocol":"vless","port":443,"settings":{"clients":[
 printf enc > "$ENCRYPTION_INFO"
 section_title() { :; }; menu_item() { :; }; prompt_default() { :; }
 current_port() { printf 443; }
-read() { case "${!#}" in choice) choice=1;; input) input='';; esac; }
+read() { case "${!#}" in choice) choice=1;; input) input='';; *) builtin read "$@";; esac; }
 systemctl() { if [[ "$1" = show ]]; then printf 'ActiveState=active\n'; else [[ "$1" != stop ]]; fi; }
 write_config() { :; }
 restart_xray() { return 1; }
@@ -965,7 +976,7 @@ if restore_install_snapshot; then exit 81; fi
 printf '%s' '{"inbounds":[{"protocol":"vless","port":443,"settings":{"users":[{"id":"00000000-0000-4000-8000-000000000000","flow":"xtls-rprx-vision"}],"decryption":"old"}}]}' > "$XRAY_CONFIG"
 printf enc > "$ENCRYPTION_INFO"
 section_title() { :; }; menu_item() { :; }; prompt_default() { :; }; current_port() { printf 443; }
-read() { case "${!#}" in choice) choice=1;; input) input='';; esac; }
+read() { case "${!#}" in choice) choice=1;; input) input='';; *) builtin read "$@";; esac; }
 systemctl() { if [[ "$1" = show ]]; then printf 'ActiveState=active\n'; fi; }
 write_config() { :; }; restart_xray() { return 1; }
 stop_xray_processes() { touch inspected; return 1; }
@@ -979,7 +990,7 @@ printf '%s' '{"inbounds":[{"protocol":"vless","port":443,"settings":{"clients":[
 printf enc > "$ENCRYPTION_INFO"
 section_title() { :; }; menu_item() { :; }; prompt_default() { :; }
 current_port() { printf 443; }
-read() { case "${!#}" in choice) choice=1;; input) input='';; esac; }
+read() { case "${!#}" in choice) choice=1;; input) input='';; *) builtin read "$@";; esac; }
 write_config() { :; }
 systemctl() { if [[ "$1" = show ]]; then printf 'ActiveState=active\n'; fi; }
 restart_xray() { if [[ -e restarted ]]; then touch BAD_SECOND_RESTART; fi; touch restarted; return 1; }
@@ -1134,7 +1145,7 @@ printf '%s' '{"inbounds":[{"protocol":"vless","port":443,"settings":{"users":[{"
 printf enc > "$ENCRYPTION_INFO"
 printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 section_title() { :; }; menu_item() { :; }; prompt_default() { :; }; current_port() { printf 443; }
-read() { case "${!#}" in choice) choice=1;; input) input='';; esac; }
+read() { case "${!#}" in choice) choice=1;; input) input='';; *) builtin read "$@";; esac; }
 systemctl() { if [[ "$1" = show ]]; then printf 'ActiveState=active\n'; fi; }; stop_xray_processes() { :; }
 write_config() {
  ROLLBACK_DIR="$RUN/pending"; mkdir "$ROLLBACK_DIR"
@@ -1582,6 +1593,22 @@ if run_official_installer invalid-argument; then exit 83; fi
 # An explicit upstream no-op exit remains successful and does not write the core.
 run_official_installer install --version v0.0.1 --without-geodata --without-logfiles --no-update-service || exit 84
 [[ $(< "$XRAY_BIN") = KEEP ]]
+''')
+ def test_verified_installer_reused_only_in_transaction(self):
+  self.run_case(['run_official_installer','normalize_official_writes'],r'''
+XRAY_INSTALL_URL=fixture XRAY_INSTALL_SHA256=7f70c95f6b418da8b4f4883343d602964915e28748993870fd554383afdbe555
+curl() { echo fetch >> count; cat "$PINNED_INSTALLER"; }
+bash() {
+    echo "$2" >> actions
+    if [[ $2 == install ]]; then cp "$1" expected; else cmp "$1" expected; fi
+}
+transaction() {
+    local official_payload=''
+    run_official_installer install || return 1
+    run_official_installer install-geodata || return 1
+}
+transaction && transaction || exit 80
+[[ $(<count) == $'fetch\nfetch' && $(<actions) == $'install\ninstall-geodata\ninstall\ninstall-geodata' ]]
 ''')
  def test_pinned_installer_transformations_fail_closed(self):
   self.run_case(['run_official_installer','normalize_official_writes'],r'''

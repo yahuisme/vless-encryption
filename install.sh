@@ -2,12 +2,12 @@
 # ==============================================================================
 # Xray VLESS Encryption 极简一键安装脚本
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.12.18
+# 版本: v26.12.22
 # ==============================================================================
 
 set -euo pipefail
 
-SCRIPT_VERSION="v26.12.18"
+SCRIPT_VERSION="v26.12.22"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
 XRAY_INSTALL_URL="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -159,7 +159,7 @@ xray_active_state() {
 }
 
 normalize_official_writes() {
-    local script="$1" content needle rest
+    local script="$1" content anchors
     # shellcheck disable=SC2016 # 固定上游源码，仅匹配字面量，不展开变量。
     local -a writes=(
         '    install -m 755 "${TMP_DIRECTORY}/$NAME" "/usr/local/bin/$NAME"'
@@ -180,14 +180,22 @@ normalize_official_writes() {
         '  systemctl daemon-reload'
         '    systemctl enable xray'
     )
-    content=$(< "$script")
-    for needle in "${writes[@]}"; do
-        needle=$'\n'"$needle"$'\n'
-        [[ "$content" = *"$needle"* ]] || return 1
-        rest=${content#*"$needle"}
-        [[ $'\n'"$rest" != *"$needle"* ]] || return 1
-        content=${content/"$needle"/"${needle%$'\n'} || exit 1"$'\n'}
-    done
+    # 以字面量匹配单行或跨两行的写入点；全部恰好出现一次才发布。
+    printf -v anchors '%s\034' "${writes[@]}"
+    content=$(ANCHORS="$anchors" awk '
+        BEGIN {
+            n = split(ENVIRON["ANCHORS"], keys, "\034")
+            for (i = 1; i < n; i++) required[keys[i]] = 1
+        }
+        {
+            pair = previous "\n" $0
+            previous = $0
+            if ($0 in required) { seen[$0]++; $0 = $0 " || exit 1" }
+            else if (pair in required) { seen[pair]++; $0 = $0 " || exit 1" }
+            print
+        }
+        END { for (k in required) if (seen[k] != 1) exit 1 }
+    ' "$script") || return 1
     printf '%s\n' "$content" > "$script"
 }
 
@@ -196,21 +204,29 @@ run_official_installer() {
     script_file=$(mktemp) || { error "无法创建官方安装程序临时文件。"; return 1; }
     log_file=$(mktemp) || { rm -f -- "$script_file"; error "无法创建安装日志。"; return 1; }
     trap 'rm -f -- "${script_file:-}" "${log_file:-}"; trap - RETURN' RETURN
-    if ! curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 120 "$XRAY_INSTALL_URL" > "$script_file"; then
-        error "下载官方 Xray 安装脚本失败。"; return 1
+    # 只复用当前安装事务已校验、已处理的内存副本，不信任磁盘缓存。
+    if [[ $1 == install-geodata && -n ${official_payload:-} ]]; then
+        printf '%s\n' "$official_payload" > "$script_file" || return 1
+    else
+        if ! curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 120 "$XRAY_INSTALL_URL" > "$script_file"; then
+            error "下载官方 Xray 安装脚本失败。"; return 1
+        fi
+        if ! printf '%s  %s\n' "$XRAY_INSTALL_SHA256" "$script_file" | sha256sum -c --status; then
+            error "官方安装脚本校验失败，已拒绝执行。"; return 1
+        fi
+        # 摘要校验后，仅改写固定源码末尾的停止状态判断；其他 return/exit 原样保留。
+        local source_text stopped_tail
+        source_text=$(<"$script_file")
+        stopped_tail=$'    [[ "$XRAY_RUNNING" -eq \'1\' ]] && start_xray\n  else\n'
+        if [[ $source_text != *"$stopped_tail"* || ${source_text#*"$stopped_tail"} == *"$stopped_tail"* ]]; then
+            error "官方安装脚本末尾语义不匹配，已拒绝执行。"; return 1
+        fi
+        printf '%s\n' "${source_text/"$stopped_tail"/$'    if [[ "$XRAY_RUNNING" -eq \'1\' ]]; then start_xray; fi\n  else\n'}" > "$script_file" || return 1
+        normalize_official_writes "$script_file" || { error "官方安装脚本写入检查未匹配，已拒绝执行。"; return 1; }
+        if [[ $1 == install && -v official_payload ]]; then
+            official_payload=$(<"$script_file") || return 1
+        fi
     fi
-    if ! printf '%s  %s\n' "$XRAY_INSTALL_SHA256" "$script_file" | sha256sum -c --status; then
-        error "官方安装脚本校验失败，已拒绝执行。"; return 1
-    fi
-    # 摘要校验后，仅改写固定源码末尾的停止状态判断；其他 return/exit 原样保留。
-    local source_text stopped_tail
-    source_text=$(<"$script_file")
-    stopped_tail=$'    [[ "$XRAY_RUNNING" -eq \'1\' ]] && start_xray\n  else\n'
-    if [[ $source_text != *"$stopped_tail"* || ${source_text#*"$stopped_tail"} == *"$stopped_tail"* ]]; then
-        error "官方安装脚本末尾语义不匹配，已拒绝执行。"; return 1
-    fi
-    printf '%s\n' "${source_text/"$stopped_tail"/$'    if [[ "$XRAY_RUNNING" -eq \'1\' ]]; then start_xray; fi\n  else\n'}" > "$script_file" || return 1
-    normalize_official_writes "$script_file" || { error "官方安装脚本写入检查未匹配，已拒绝执行。"; return 1; }
     DAT_PATH=/usr/local/share/xray JSON_PATH=/usr/local/etc/xray JSONS_PATH='' \
         bash "$script_file" "$@" >"$log_file" 2>&1 || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -400,7 +416,7 @@ write_config() {
         validate_reality_key "$private" && validate_reality_key "$public" && valid_sni "$sni" && valid_short_id "$short_id" || return 1
     fi
     account=$(service_account) || { error "无法确定 Xray systemd 服务账户。"; return 1; }
-    was_active=$(xray_active_state) || return 1
+    was_active=${11:-$(xray_active_state)} || return 1
 
     config_dir=${XRAY_CONFIG%/*}
     if [ -L "$config_dir" ]; then error "配置目录为符号链接，未修改：$config_dir"; return 1; fi
@@ -488,6 +504,18 @@ write_config() {
         error "Xray 配置校验失败，未替换现有配置。"; sed -n '1,40p' "$test_log" >&2 || true; rm -f "$tmp" "$test_log"; return 1
     fi
     rm -f "$test_log"
+    # 比较迁移后的配置和客户端材料；确实无变化时保留现有订阅和快照。
+    if [[ $preserve == true && -f $XRAY_CONFIG && -f $ENCRYPTION_INFO && $(<"$ENCRYPTION_INFO") == "$encryption" ]] &&
+       { [[ $mode == reality && -f $REALITY_INFO && $(<"$REALITY_INFO") == "$public|$sni|$short_id" ]] ||
+         [[ $mode != reality && ! -e $REALITY_INFO ]]; }; then
+        local equal
+        equal=$(jq -s 'length == 2 and .[0] == .[1]' "$XRAY_CONFIG" "$tmp") || { rm -f "$tmp"; return 1; }
+        if [[ $equal == true ]]; then
+            cleanup_staged_files || warning "部分临时文件未能清理。"
+            config_unchanged=true
+            return 0
+        fi
+    fi
     snapshot=$(mktemp -d /tmp/xray-rollback.XXXXXX) || { rm -f "$tmp"; return 1; }
     STAGED_FILES+=("$snapshot")
     if ! chmod 700 "$snapshot" ||
@@ -643,16 +671,13 @@ show_subscription() {
         error "首个入站不是可导出的 VLESS Encryption（RAW/TCP + Vision）配置。"
         return 1
     }
-    uuid=$(jq -r '.uuid' <<< "$cfg") || return 1
-    port=$(jq -r '.port' <<< "$cfg") || return 1
+    local fields decryption listen required=''
+    fields=$(jq -r '[.uuid, .port, .decryption, .security, .listen] | @tsv' <<< "$cfg") || return 1
+    IFS=$'\t' read -r uuid port decryption security listen <<< "$fields"
     encryption=$(<"$ENCRYPTION_INFO") || return 1
-    local decryption
-    decryption=$(jq -r '.decryption' <<< "$cfg") || return 1
     if ! valid_port "$port" || ! valid_uuid "$uuid" || ! validate_encryption_pair "$decryption" "$encryption"; then
         error "客户端加密信息或配置参数无效，或与服务端不匹配，未生成订阅链接。"; return 1
     fi
-    local listen required=''
-    listen=$(jq -r '.listen' <<< "$cfg") || return 1
     case "$listen" in
         ::|'') ;;
         *:*) required=6 ;;
@@ -662,7 +687,6 @@ show_subscription() {
        [[ ( "$required" == 4 && "$address" == *:* ) || ( "$required" == 6 && "$address" != *:* ) ]]; then
         error "无法获取与入站监听匹配的公网 IP，未生成订阅。"; return 1
     fi
-    security=$(jq -r '.security' <<< "$cfg") || return 1
     if [ "$security" = reality ]; then
         [ -f "$REALITY_INFO" ] || { error "缺少 REALITY 客户端信息。"; return 1; }
         IFS='|' read -r public sni sid < "$REALITY_INFO" || return 1
@@ -1194,7 +1218,7 @@ validate_retained_file_logs() {
 }
 
 update_xray() {
-    local expected="$1" installed
+    local expected="$1" installed official_payload=''
     [ -f /etc/systemd/system/xray.service ] || { error "主服务文件缺失，请先恢复 /etc/systemd/system/xray.service。"; return 1; }
     validate_install_paths || return 1
     begin_install_snapshot update || { error "无法准备更新回滚快照。"; return 1; }
@@ -1260,7 +1284,7 @@ restart_xray() {
 
 install_selected() {
     local port="$1" uuid="$2" mode="$3" sni="${4:-}" sid="${5:-}" pair dec enc keys private public
-    local total=4 path
+    local total=4 path official_payload=''
     local -a service_args=()
     [ "$mode" != reality ] || total=5
     validate_install_paths || return 1
@@ -1335,7 +1359,7 @@ interactive_install() {
 
 modify_config() {
     local cfg current_mode target_mode choice port old_port uuid sni="" sid="20220701" dec enc private="" public="" pair keys input
-    local step=0 total=1 was_active=false
+    local step=0 total=1 was_active=false config_unchanged=false fields
     if [ -n "$INSTALL_ROLLBACK_DIR" ] && [ -d "$INSTALL_ROLLBACK_DIR" ]; then
         error "存在未完成恢复，请先处理快照：$INSTALL_ROLLBACK_DIR"; return 1
     fi
@@ -1345,11 +1369,10 @@ modify_config() {
     fi
 
     cfg=$(link_config) || { error "首个入站不是可修改的 VLESS Encryption（RAW/TCP + Vision）配置。"; return 1; }
-    current_mode=$(jq -r '.security' <<< "$cfg") || return 1
+    fields=$(jq -r '[.security, .port, .uuid, .decryption] | @tsv' <<< "$cfg") || return 1
+    IFS=$'\t' read -r current_mode old_port uuid dec <<< "$fields"
     [ "$current_mode" = reality ] || current_mode=encryption
-    old_port=$(jq -r '.port' <<< "$cfg") || return 1
     port=$old_port
-    uuid=$(jq -r '.uuid' <<< "$cfg") || return 1
 
     echo
     section_title "当前模式：$([ "$current_mode" = reality ] && echo 'VLESS Encryption + REALITY' || echo 'VLESS Encryption')"
@@ -1409,7 +1432,6 @@ modify_config() {
     fi
 
     if [ "$target_mode" = "$current_mode" ]; then
-        dec=$(jq -r '.decryption' <<< "$cfg") || return 1
         enc=$(<"$ENCRYPTION_INFO") || return 1
     else
         step=$((step + 1)); print_step "$step" "$total" "正在生成 $([ "$target_mode" = reality ] && echo 'REALITY 模式' || echo 'Encryption 模式') 密钥材料..."
@@ -1418,15 +1440,11 @@ modify_config() {
     fi
     was_active=$(xray_active_state) || return 1
     step=$((step + 1)); print_step "$step" "$total" "正在写入并校验新配置..."
-    if [ "$target_mode" = reality ]; then
-        if ! write_config "$port" "$uuid" "$dec" "$enc" reality "$private" "$public" "$sni" "$sid" true; then
-            error "配置写入失败。"
-            return 1
-        fi
-    elif ! write_config "$port" "$uuid" "$dec" "$enc" encryption "" "" "" "" true; then
+    if ! write_config "$port" "$uuid" "$dec" "$enc" "$target_mode" "$private" "$public" "$sni" "$sid" true "$was_active"; then
         error "配置写入失败。"
         return 1
     fi
+    if [[ $config_unchanged == true ]]; then info "配置未变化，无需重启。"; return 0; fi
     if [ "$was_active" = true ] && ! restart_xray; then
         error "正在回滚配置。"
         RECOVERY_PENDING=true
