@@ -2,12 +2,12 @@
 # ==============================================================================
 # Xray VLESS Encryption 极简一键安装脚本
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.12.22
+# 版本: v26.12.25
 # ==============================================================================
 
 set -euo pipefail
 
-SCRIPT_VERSION="v26.12.22"
+SCRIPT_VERSION="v26.12.25"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
 XRAY_INSTALL_URL="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -1217,6 +1217,15 @@ validate_retained_file_logs() {
     done <<< "$paths"
 }
 
+restore_running_state() {
+    local unit=$INSTALL_ROLLBACK_DIR/xray.service
+    if [[ -f $INSTALL_ROLLBACK_DIR/was-active || ( ! -e $unit && ! -L $unit ) ]]; then
+        restart_xray
+    else
+        systemctl stop xray && [[ $(xray_active_state) == false ]]
+    fi
+}
+
 update_xray() {
     local expected="$1" installed official_payload=''
     [ -f /etc/systemd/system/xray.service ] || { error "主服务文件缺失，请先恢复 /etc/systemd/system/xray.service。"; return 1; }
@@ -1234,7 +1243,7 @@ update_xray() {
         error "新核心无法加载现有配置，正在回滚。"
     elif ! restore_enablement; then
         error "恢复 Xray 启用状态失败，正在回滚。"
-    elif ! { if [ -f "$INSTALL_ROLLBACK_DIR/was-active" ]; then restart_xray; else systemctl stop xray; fi; }; then
+    elif ! restore_running_state; then
         error "恢复 Xray 运行状态失败，正在回滚。"
     else
         clear_install_snapshot
@@ -1319,10 +1328,7 @@ install_selected() {
         print_step 4 "$total" "正在写入并校验配置..."
         write_config "$port" "$uuid" "$dec" "$enc" encryption || { abort_install; return 1; }
     fi
-    if ! restore_enablement ||
-       ! { if [ -f "$INSTALL_ROLLBACK_DIR/xray.service" ] || [ -L "$INSTALL_ROLLBACK_DIR/xray.service" ]; then
-               if [ -f "$INSTALL_ROLLBACK_DIR/was-active" ]; then restart_xray; else systemctl stop xray; fi
-           else restart_xray; fi; }; then
+    if ! restore_enablement || ! restore_running_state; then
         abort_install || return 1
         return 1
     fi

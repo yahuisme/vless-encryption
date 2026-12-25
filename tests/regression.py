@@ -36,6 +36,8 @@ timedatectl() { exit 99; }; chronyc() { exit 99; }; ntpdate() { exit 99; }; jour
 mkdir -p "$RUN/proc/sys/kernel/random"
 printf '00000000-0000-4000-8000-000000000000\\n' > "$RUN/proc/sys/kernel/random/uuid"
 '''
+   if 'update_xray' in names or 'install_selected' in names:
+    names=list(dict.fromkeys(names+['restore_running_state','xray_active_state']))
    if 'restore_install_snapshot' in names:
     names=list(dict.fromkeys(names+['xray_pids','stop_xray_processes','clear_rollback']))
     setup+='\npgrep() { return 1; }\n'
@@ -951,6 +953,23 @@ restore_install_snapshot() { touch restored; }
 if update_xray 26.11.9; then exit 81; fi
 [[ -f restored && -s "$RUN/parser-calls" && -d "$INSTALL_ROLLBACK_DIR" ]]
 ''')
+ def test_stopped_update_requires_confirmed_stop(self):
+  self.run_case(['update_xray'],r'''
+mkdir -p "$RUN/system"; touch "$RUN/system/xray.service"
+begin_install_snapshot() { INSTALL_ROLLBACK_DIR=$RUN/system; }
+run_official_installer() { :; }; current_xray_version() { echo 26.11.9; }
+test_xray_config() { :; }; restore_enablement() { :; }
+clear_install_snapshot() { touch committed; }; restore_install_snapshot() { touch restored; }
+systemctl() { case $1 in stop) touch stopped;; show) echo "ActiveState=$reply";; esac; }
+stop_xray_processes() { exit 84; }  # Other units may share the same binary.
+for reply in active activating unknown; do
+ if update_xray 26.11.9; then exit 81; fi
+ [[ -f stopped && -f restored && ! -e committed ]] || exit 82
+ rm stopped restored
+done
+reply=inactive; update_xray 26.11.9 || exit 83
+[[ -e committed && ! -e restored ]]
+''')
  def test_update_preserves_stopped(self):
   self.run_case(['update_xray','begin_install_snapshot','clear_install_snapshot'],r'''
 mkdir -p "$RUN/system" "$RUN/geo"; printf UNIT > "$RUN/system/xray.service"
@@ -1349,7 +1368,8 @@ restore_install_snapshot || exit 84
  def test_reinstall_preserves_stopped_and_enablement_scope(self):
   self.run_case(['install_selected','begin_install_snapshot','restore_install_snapshot','clear_install_snapshot','abort_install','clear_rollback'],r'''
 mkdir -p "$RUN/system" "$RUN/geo"
-printf OLD > "$XRAY_BIN"; chmod +x "$XRAY_BIN"; printf '{}' > "$XRAY_CONFIG"; printf UNIT > "$RUN/system/xray.service"
+printf OLD > "$XRAY_BIN"; chmod +x "$XRAY_BIN"; printf '{}' > "$XRAY_CONFIG"
+printf UNIT > "$RUN/system/custom.service"; ln -s custom.service "$RUN/system/xray.service"
 STATE=inactive; ENABLED=enabled-runtime
 systemctl() {
  case "$*" in
