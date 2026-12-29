@@ -47,6 +47,9 @@ printf '00000000-0000-4000-8000-000000000000\\n' > "$RUN/proc/sys/kernel/random/
     names=list(dict.fromkeys(names+['cleanup_staged_files']))
    if any(n in names for n in ('begin_install_snapshot','restore_install_snapshot','update_xray','install_selected')) and 'restore_enablement()' in SRC:
     names=list(dict.fromkeys(names+['xray_enabled_state','restore_enablement']))
+   if 'modify_config' in names:
+    names=list(dict.fromkeys(names+['check_port','port_in_use']))
+    if 'ss()' not in body: setup+='\nss() { :; }\n'
    if 'public_ip' in names and 'cache_public_ip()' in SRC:
     names=list(dict.fromkeys(names+['cache_public_ip']))
    if any(n in names for n in ('update_xray','install_selected')) and 'validate_install_paths()' in SRC:
@@ -165,6 +168,35 @@ restart_xray() { return 1; }
 rollback_config() { touch wrongly-restored; }
 if modify_config; then exit 81; fi
 [[ ! -e wrongly-restored ]]
+''')
+ def test_public_ip_rejects_linked_cache_directory(self):
+  self.run_case(['public_ip','valid_ipv4','valid_ipv6'],r'''
+mkdir outside; ln -s outside etc
+printf 192.0.2.9 > outside/.public-ip
+curl() { touch called; printf 192.0.2.1; }
+if public_ip; then exit 81; fi
+rm outside/.public-ip
+if public_ip; then exit 82; fi
+[[ ! -e called && ! -e outside/.public-ip ]]
+''')
+ def test_stopped_modify_rechecks_retained_port(self):
+  self.run_case(['modify_config','valid_port','valid_uuid','check_port','port_in_use'],r'''
+printf '%s' '{"inbounds":[{"protocol":"vless","port":443,"settings":{"users":[{"id":"00000000-0000-4000-8000-000000000000","flow":"xtls-rprx-vision"}],"decryption":"old"}}]}' > "$XRAY_CONFIG"
+printf enc > "$ENCRYPTION_INFO"
+section_title() { :; }; menu_item() { :; }; prompt_default() { :; }
+ss() { [[ $* == *:443 ]] || return 2; touch queried; printf LISTEN; }
+write_config() { touch written; }; clear_rollback() { :; }; show_subscription() { :; }
+if modify_config <<< $'1\n\n00000000-0000-4000-8000-000000000001'; then exit 81; fi
+[[ -e queried && ! -e written ]]
+''')
+ def test_validation_failure_keeps_credentials_private(self):
+  self.run_case(['write_config'],r'''
+validate_encryption_pair() { :; }
+test_xray_config() { printf 'invalid privateKey: SENTINEL\n' >&2; touch probed; return 1; }
+if write_config 443 uuid dec enc encryption >output 2>&1; then exit 81; fi
+[[ -e probed && ! -e $XRAY_CONFIG ]]
+grep -q 校验失败 output
+if grep -q SENTINEL output; then exit 82; fi
 ''')
  def test_public_ip_rejects_bad_cache_and_response(self):
   self.run_case(['public_ip','valid_ipv4','valid_ipv6'],r'''
@@ -1781,9 +1813,14 @@ update_xray 26.11.9 || exit 83
 validate_encryption_pair() { :; }; service_account() { printf '%s:%s' "$(id -u)" "$(id -g)"; }
 printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 printf '{}' > "$XRAY_CONFIG"
+# 模拟提交后仍需清理的临时文件，不依赖校验日志的存在。
+mv() {
+ command mv "$@" || return 1
+ if [[ ${!#} == "$XRAY_CONFIG" ]]; then touch "${@: -2:1}"; fi
+}
 rm() {
  local target="${!#}"
- if [[ "$target" == "$RUN/tmp."* ]]; then
+ if [[ "$target" == "$XRAY_CONFIG.tmp."* ]]; then
   [[ "$1" != -rf ]] || touch cleanup-failed
   return 1
  fi

@@ -2,12 +2,12 @@
 # ==============================================================================
 # Xray VLESS Encryption 极简一键安装脚本
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.12.25
+# 版本: v26.12.29
 # ==============================================================================
 
 set -euo pipefail
 
-SCRIPT_VERSION="v26.12.25"
+SCRIPT_VERSION="v26.12.29"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
 XRAY_INSTALL_URL="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -398,7 +398,7 @@ generate_reality_keys() {
 
 write_config() {
     local port="$1" uuid="$2" decryption="$3" encryption="$4" mode="$5" private="${6:-}" public="${7:-}" sni="${8:-}" short_id="${9:-}"
-    local tmp account enc_tmp reality_tmp test_log snapshot merged path config_dir was_active
+    local tmp account enc_tmp reality_tmp snapshot merged path config_dir was_active
     local preserve="${10:-false}"
     cleanup_staged_files || warning "部分临时文件未能清理。"
     if [ -n "$ROLLBACK_DIR" ] && [ -d "$ROLLBACK_DIR" ]; then
@@ -496,14 +496,12 @@ write_config() {
                 else error("invalid port range") end)))' "$tmp" >/dev/null; then
         rm -f "$tmp"; error "端口与保留的入站冲突或配置无效，未修改配置。"; return 1
     fi
-    test_log=$(mktemp) || { rm -f "$tmp"; return 1; }
-    STAGED_FILES+=("$test_log")
-    chmod 600 "$test_log" || { rm -f "$tmp" "$test_log"; return 1; }
     chown "$account" "$tmp" || { rm -f "$tmp"; return 1; }
-    if ! test_xray_config "$tmp" "$account" >"$test_log" 2>&1; then
-        error "Xray 配置校验失败，未替换现有配置。"; sed -n '1,40p' "$test_log" >&2 || true; rm -f "$tmp" "$test_log"; return 1
+    # Xray 校验错误可能包含完整私钥，不回显原始输出。
+    if ! test_xray_config "$tmp" "$account" >/dev/null 2>&1; then
+        error "Xray 配置校验失败，未替换现有配置。请检查入站参数和服务账户权限。"
+        rm -f "$tmp"; return 1
     fi
-    rm -f "$test_log"
     # 比较迁移后的配置和客户端材料；确实无变化时保留现有订阅和快照。
     if [[ $preserve == true && -f $XRAY_CONFIG && -f $ENCRYPTION_INFO && $(<"$ENCRYPTION_INFO") == "$encryption" ]] &&
        { [[ $mode == reality && -f $REALITY_INFO && $(<"$REALITY_INFO") == "$public|$sni|$short_id" ]] ||
@@ -609,6 +607,9 @@ cache_public_ip() {
 
 public_ip() {
     local ip endpoint cache_file="/usr/local/etc/xray/.public-ip" expired required="${1:-}"
+    if [[ -L ${cache_file%/*} ]]; then
+        error "配置目录为符号链接，未读取或写入公网 IP 缓存。"; return 1
+    fi
     # 缓存 1 天；不读取链接，不把失败请求的残缺输出当成地址。
     if [ -f "$cache_file" ] && [ ! -L "$cache_file" ] &&
        expired=$(find "$cache_file" -mmin +1440 2>/dev/null) && [ -z "$expired" ]; then
@@ -1239,7 +1240,7 @@ update_xray() {
         error "未能确认已安装 Xray v$expected，正在回滚。"
     elif ! run_official_installer install-geodata; then
         error "GeoIP/GeoSite 更新失败，正在回滚。"
-    elif ! test_xray_config "$XRAY_CONFIG"; then
+    elif ! test_xray_config "$XRAY_CONFIG" >/dev/null 2>&1; then
         error "新核心无法加载现有配置，正在回滚。"
     elif ! restore_enablement; then
         error "恢复 Xray 启用状态失败，正在回滚。"
@@ -1406,7 +1407,6 @@ modify_config() {
     esac
 
     read -r -p " -> 新端口 (当前: $(prompt_default "$port"), 回车保留): " input || { error "读取端口失败。"; return 2; }; port=${input:-$port}; valid_port "$port" || { error "端口无效。"; return 1; }
-    if [ "$port" != "$old_port" ]; then check_port "$port" || return 1; fi
     read -r -p " -> 新UUID (当前: $(prompt_default "$uuid"), 回车保留): " input || { error "读取 UUID 失败。"; return 2; }; uuid=${input:-$uuid}; valid_uuid "$uuid" || { error "UUID 格式无效。"; return 1; }
 
     if [ "$target_mode" != "$current_mode" ]; then
@@ -1445,6 +1445,7 @@ modify_config() {
         IFS='|' read -r dec enc <<< "$pair"
     fi
     was_active=$(xray_active_state) || return 1
+    if [[ $was_active != true || $port != "$old_port" ]]; then check_port "$port" || return 1; fi
     step=$((step + 1)); print_step "$step" "$total" "正在写入并校验新配置..."
     if ! write_config "$port" "$uuid" "$dec" "$enc" "$target_mode" "$private" "$public" "$sni" "$sid" true "$was_active"; then
         error "配置写入失败。"
