@@ -71,6 +71,8 @@ printf '00000000-0000-4000-8000-000000000000\\n' > "$RUN/proc/sys/kernel/random/
    names=list(dict.fromkeys(names+['xray_executable','test_xray_config','service_workdir']))
    if any(n in names for n in ('show_subscription','write_config','modify_config','validate_encryption_pair')):
     names=list(dict.fromkeys(names+['validate_encryption_pair','validate_encryption_token','valid_appearance','derive_public_key','match_mlkem_key','reality_verify_key']))
+   if any(n in names for n in ('restore_running_state','uninstall_xray','restore_install_snapshot','on_exit','modify_config')):
+    names=list(dict.fromkeys(names+['stop_xray_unit']))
    parts=[]
    for n in names:
     text=extract(n)
@@ -298,7 +300,7 @@ pair=$(generate_encryption_pair); IFS='|' read -r dec enc <<< "$pair"
 keys=$(generate_reality_keys); IFS='|' read -r private public <<< "$keys"
 write_config 18443 00000000-0000-4000-8000-000000000000 "$dec" "$enc" reality "$private" "$public" www.example.com aa
 clear_rollback
-jq '.inbounds[0].streamSettings |= (.method="TCP" | .network="grpc" | .security="ReALiTY")' "$XRAY_CONFIG" > fixture.json
+jq '.inbounds[0].protocol="VLeSs" | .inbounds[0].streamSettings |= (.method="TCP" | .network="grpc" | .security="ReALiTY")' "$XRAY_CONFIG" > fixture.json
 mv fixture.json "$XRAY_CONFIG"
 test_xray_config "$XRAY_CONFIG" >/dev/null || exit 83
 show_subscription >/dev/null || { echo 'native aliases blocked export'; exit 84; }
@@ -306,7 +308,7 @@ cp "$SUBSCRIPTION_INFO" before
 CHOICE=1
 modify_config >/dev/null || exit 85
 cmp before "$SUBSCRIPTION_INFO"
-jq -e '.inbounds[0].streamSettings | .method == "raw" and .security == "reality"' "$XRAY_CONFIG" >/dev/null
+jq -e '.inbounds[0].protocol == "VLeSs" and (.inbounds[0].streamSettings | .method == "raw" and .security == "reality")' "$XRAY_CONFIG" >/dev/null
 # Mixed-case REALITY must also be removed on a direct switch to Encryption.
 jq '.inbounds[0].streamSettings.security="ReALiTY"' "$XRAY_CONFIG" > fixture.json
 mv fixture.json "$XRAY_CONFIG"
@@ -393,9 +395,9 @@ validate_encryption_pair() { :; }; validate_reality_key() { :; }; valid_sni() { 
 service_account() { printf '%s:%s\n' "$(id -u)" "$(id -g)"; }
 printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 printf '%s' '{"inbounds":[{"settings":{"clients":[{"id":"old"},{"id":"extra"}]},"streamSettings":{"network":"tcp","tcpSettings":{"header":{"type":"none"}},"security":"reality","realitySettings":{"dest":"old.example:443","serverNames":["old.example"],"shortIds":["aa","bb"]}}}],"dns":{"servers":["1.1.1.1"]}}' > "$XRAY_CONFIG"
-jq '.outbounds=[{protocol:"freedom",settings:{domainStrategy:"UseIPv4v6",targetStrategy:"",redirect:"127.0.0.1:80"}}]' "$XRAY_CONFIG" > extra; mv extra "$XRAY_CONFIG"
+jq '.outbounds=[{protocol:"FrEeDoM",settings:{domainStrategy:"UseIPv4v6",targetStrategy:"",redirect:"127.0.0.1:80"}}]' "$XRAY_CONFIG" > extra; mv extra "$XRAY_CONFIG"
 write_config 443 uuid dec enc reality private public new.example 20220701 true
-jq -e '.outbounds[0] | .streamSettings.sockopt.domainStrategy=="UseIPv4v6" and .settings.redirect=="127.0.0.1:80" and (.settings|has("domainStrategy")|not) and (.settings|has("targetStrategy")|not)' "$XRAY_CONFIG" >/dev/null
+jq -e '.outbounds[0] | .protocol=="FrEeDoM" and .streamSettings.sockopt.domainStrategy=="UseIPv4v6" and .settings.redirect=="127.0.0.1:80" and (.settings|has("domainStrategy")|not) and (.settings|has("targetStrategy")|not)' "$XRAY_CONFIG" >/dev/null
 jq -e '.inbounds[0] | (.settings.users[0].id=="uuid" and .settings.users[1].id=="extra" and (.settings|has("clients")|not) and .streamSettings.method=="raw" and (.streamSettings|has("network")|not) and .streamSettings.rawSettings.header.type=="none" and .streamSettings.realitySettings.target=="new.example:443" and (.streamSettings.realitySettings|has("dest")|not))' "$XRAY_CONFIG" >/dev/null
 jq -e '.dns.servers==["1.1.1.1"]' "$XRAY_CONFIG" >/dev/null
 ''')
@@ -534,7 +536,7 @@ ROLLBACK_DIR="$RUN/inner"; mkdir "$ROLLBACK_DIR"
 printf BASELINE > "$ROLLBACK_DIR/config.json"; touch "$ROLLBACK_DIR/was-active"
 printf CURRENT > "$XRAY_CONFIG"; printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 touch staging; STAGED_FILES=("$RUN/staging" "$ROLLBACK_DIR")
-systemctl() { [[ "$1" == stop ]]; }; stop_xray_processes() { :; }
+systemctl() { case $1 in stop) :;; show) echo ActiveState=inactive;; *) return 1;; esac; }; stop_xray_processes() { :; }
 restart_xray() { touch restarted; }; warning() { touch warned; }
 rm() { [[ "${!#}" != "$RUN/staging" ]] && command rm "$@"; }
 (on_exit 0) && result=0 || result=$?
@@ -589,7 +591,7 @@ ROLLBACK_DIR="$RUN/pending"; mkdir "$ROLLBACK_DIR"
 printf BASELINE > "$ROLLBACK_DIR/config.json"; touch "$ROLLBACK_DIR/was-active"
 printf CURRENT > "$XRAY_CONFIG"
 printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
-systemctl() { [[ "$FAILURE" != stop ]]; }
+systemctl() { if [[ $1 == show ]]; then echo ActiveState=inactive; else [[ $FAILURE != stop ]]; fi; }
 stop_xray_processes() { [[ "$FAILURE" != process ]]; }
 restore_file() { [[ "$FAILURE" != restore ]] && cp -p "$1" "$2"; }
 restart_xray() { [[ "$FAILURE" != restart ]]; }
@@ -670,16 +672,16 @@ rollback_config || exit 81
 INSTALL_ROLLBACK_DIR="$RUN/snapshot"; mkdir -p "$INSTALL_ROLLBACK_DIR" "$RUN/system" "$RUN/geo"
 printf OLD > "$INSTALL_ROLLBACK_DIR/xray"; printf OLDUNIT > "$INSTALL_ROLLBACK_DIR/xray.service"; printf NEW > "$XRAY_BIN"
 pgrep() { [[ ! -e terminated ]] || return 1; printf 12; }; readlink() { printf '%s' "$XRAY_BIN"; }
-kill() { touch terminated; }; systemctl() { if [[ "$1" = show ]]; then printf 'ActiveState=active\n'; fi; }
+kill() { touch terminated; }; systemctl() { case $1 in show) echo "ActiveState=${unit_state:-active}";; stop) unit_state=inactive;; esac; }
 restore_install_snapshot
 [[ -e terminated && ! -e "$RUN/snapshot" && $(< "$XRAY_BIN") = OLD ]]
 ''')
   self.run_case(names,r'''
 INSTALL_ROLLBACK_DIR="$RUN/snapshot"; mkdir -p "$INSTALL_ROLLBACK_DIR" "$RUN/system" "$RUN/geo"
 printf NEW > "$XRAY_BIN"; printf UNIT > "$RUN/system/xray.service"
-systemctl() { if [[ "$1" = show ]]; then printf 'ActiveState=active\n'; else [[ "$1" != disable ]]; fi; }; pgrep() { return 1; }
+systemctl() { case $1 in show) echo "ActiveState=${unit_state:-active}";; stop) unit_state=inactive;; disable) touch attempted; return 1;; esac; }; pgrep() { return 1; }
 if restore_install_snapshot; then exit 81; fi
-[[ -e "$XRAY_BIN" && -e "$RUN/system/xray.service" && -d "$INSTALL_ROLLBACK_DIR" ]]
+[[ -e attempted && -e "$XRAY_BIN" && -e "$RUN/system/xray.service" && -d "$INSTALL_ROLLBACK_DIR" ]]
 ''')
   self.run_case(names,r'''
 INSTALL_ROLLBACK_DIR="$RUN/snapshot"; mkdir -p "$INSTALL_ROLLBACK_DIR" "$RUN/geo"
@@ -893,7 +895,7 @@ done
 mkdir -p "$RUN/system" "$RUN/geo"; printf UNIT > "$RUN/system/xray.service"
 printf '#!/bin/sh\nexit 0\n# old\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 printf '{}' > "$XRAY_CONFIG"; printf ORIGINAL > "$SUBSCRIPTION_INFO"; chmod 600 "$SUBSCRIPTION_INFO"
-systemctl() { if [[ "$1" = show ]]; then printf 'ActiveState=active\n'; fi; }
+systemctl() { case $1 in show) echo "ActiveState=${unit_state:-active}";; stop) unit_state=inactive;; esac; }
 run_official_installer() { :; }
 generate_encryption_pair() { printf 'dec|enc'; }; validate_encryption_pair() { :; }
 service_account() { printf '%s:%s' "$(id -u)" "$(id -g)"; }
@@ -992,14 +994,14 @@ begin_install_snapshot() { INSTALL_ROLLBACK_DIR=$RUN/system; }
 run_official_installer() { :; }; current_xray_version() { echo 26.11.9; }
 test_xray_config() { :; }; restore_enablement() { :; }
 clear_install_snapshot() { touch committed; }; restore_install_snapshot() { touch restored; }
-systemctl() { case $1 in stop) touch stopped;; show) echo "ActiveState=$reply";; esac; }
+systemctl() { case $1 in stop) touch stopped;; show) echo "ActiveState=${reply%:*}"; return "${reply##*:}";; esac; }
 stop_xray_processes() { exit 84; }  # Other units may share the same binary.
-for reply in active activating unknown; do
+for reply in active:0 activating:0 unknown:0 failed:0 inactive:5; do
  if update_xray 26.11.9; then exit 81; fi
  [[ -f stopped && -f restored && ! -e committed ]] || exit 82
  rm stopped restored
 done
-reply=inactive; update_xray 26.11.9 || exit 83
+reply=inactive:0; update_xray 26.11.9 || exit 83
 [[ -e committed && ! -e restored ]]
 ''')
  def test_update_preserves_stopped(self):
@@ -1028,7 +1030,7 @@ printf '%s' '{"inbounds":[{"protocol":"vless","port":443,"settings":{"users":[{"
 printf enc > "$ENCRYPTION_INFO"
 section_title() { :; }; menu_item() { :; }; prompt_default() { :; }; current_port() { printf 443; }
 read() { case "${!#}" in choice) choice=1;; input) input='';; *) builtin read "$@";; esac; }
-systemctl() { if [[ "$1" = show ]]; then printf 'ActiveState=active\n'; fi; }
+systemctl() { case $1 in show) echo "ActiveState=${unit_state:-active}";; stop) unit_state=inactive;; esac; }
 write_config() { :; }; restart_xray() { return 1; }
 stop_xray_processes() { touch inspected; return 1; }
 rollback_config() { touch wrongly-restored; }
@@ -1043,7 +1045,7 @@ section_title() { :; }; menu_item() { :; }; prompt_default() { :; }
 current_port() { printf 443; }
 read() { case "${!#}" in choice) choice=1;; input) input='';; *) builtin read "$@";; esac; }
 write_config() { :; }
-systemctl() { if [[ "$1" = show ]]; then printf 'ActiveState=active\n'; fi; }
+systemctl() { case $1 in show) echo "ActiveState=${unit_state:-active}";; stop) unit_state=inactive;; esac; }
 restart_xray() { if [[ -e restarted ]]; then touch BAD_SECOND_RESTART; fi; touch restarted; return 1; }
 stop_xray_processes() { :; }
 rollback_config() { touch restore-attempted; return 1; }
@@ -1059,6 +1061,30 @@ stop_xray_processes
 [[ -f stopped ]]
 pgrep() { return 2; }
 if stop_xray_processes; then exit 82; fi
+''')
+ def test_unconfirmed_stop_preserves_files(self):
+  names=['uninstall_xray','has_xray_residue','restore_install_snapshot','clear_install_snapshot','on_exit','rollback_config']
+  for action in ('uninstall','install','edit'):
+   with self.subTest(action=action):
+    self.run_case(names,'action='+action+'\n'+r'''
+mkdir system etc snapshot; touch system/xray.service
+test_xray_config() { :; }
+XRAY_CONFIG=$RUN/etc/config.json
+printf CURRENT > "$XRAY_CONFIG"; printf OLD > snapshot/config.json
+systemctl() {
+ case $1 in
+  stop) touch stopped;;
+  show) if [[ ! -f stopped ]]; then echo ActiveState=active; else touch checked; echo ActiveState=inactive; return 5; fi;;
+  disable) touch disabled;;
+ esac
+}
+case $action in
+ uninstall) if uninstall_xray <<< y; then exit 81; fi;;
+ install) INSTALL_ROLLBACK_DIR=$RUN/snapshot; if restore_install_snapshot; then exit 82; fi;;
+ edit) ROLLBACK_DIR=$RUN/snapshot; if (on_exit 0); then exit 83; fi;;
+esac
+[[ -e stopped && -e checked && ! -e disabled && -e system/xray.service ]]
+[[ $(< "$XRAY_CONFIG") == CURRENT && $(< snapshot/config.json) == OLD ]]
 ''')
  def test_uninstall_query_failure_keeps_files(self):
   self.run_case(['uninstall_xray','has_xray_residue','xray_pids','stop_xray_processes'],r'''
@@ -1197,7 +1223,7 @@ printf enc > "$ENCRYPTION_INFO"
 printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
 section_title() { :; }; menu_item() { :; }; prompt_default() { :; }; current_port() { printf 443; }
 read() { case "${!#}" in choice) choice=1;; input) input='';; *) builtin read "$@";; esac; }
-systemctl() { if [[ "$1" = show ]]; then printf 'ActiveState=active\n'; fi; }; stop_xray_processes() { :; }
+systemctl() { case $1 in show) echo "ActiveState=${unit_state:-active}";; stop) unit_state=inactive;; esac; }; stop_xray_processes() { :; }
 write_config() {
  ROLLBACK_DIR="$RUN/pending"; mkdir "$ROLLBACK_DIR"
  cp "$XRAY_CONFIG" "$ROLLBACK_DIR/config.json"; cp "$ENCRYPTION_INFO" "$ROLLBACK_DIR/encryption.info"
@@ -1338,6 +1364,14 @@ if show_subscription; then exit 82; fi
 [[ $(< "$SUBSCRIPTION_INFO") = ORIGINAL ]]
 public_ip() { [[ "$1" == 6 ]] && printf '[2001:db8::7]'; }
 show_subscription >/dev/null || exit 83
+jq '.inbounds[0] |= (.listen="::" | .streamSettings.sockopt.v6only=true)' "$XRAY_CONFIG" > v6; mv v6 "$XRAY_CONFIG"
+cp "$SUBSCRIPTION_INFO" prior
+public_ip() { printf 192.0.2.1; }
+if show_subscription >/dev/null; then echo 'IPv4 link for IPv6-only socket'; exit 84; fi
+cmp prior "$SUBSCRIPTION_INFO"
+public_ip() { [[ $1 == 6 ]] && printf '[2001:db8::8]'; }
+show_subscription >/dev/null || exit 85
+grep -Fq '@[2001:db8::8]:443?' "$SUBSCRIPTION_INFO"
 ''')
  def test_invalid_subscription_rejected(self):
   o=self.run_case(['show_subscription','validate_encryption_token','valid_appearance','valid_port','valid_uuid','uri_encode'],r'''

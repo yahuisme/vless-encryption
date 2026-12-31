@@ -1,6 +1,6 @@
 # VLESS Encryption 一键安装脚本
 
-版本：`v26.12.29`
+版本：`v26.12.31`
 
 用于部署 VLESS Encryption，可选 REALITY。客户端必须支持 VLESS Encryption、`encryption` 参数和 Vision。仅支持普通 VLESS 或 REALITY 的客户端无法使用。
 
@@ -24,6 +24,8 @@ curl -fsSLo vless-encryption.sh https://raw.githubusercontent.com/yahuisme/vless
 ## 管理
 
 在下载目录运行 `bash vless-encryption.sh`。选 `6` 修改配置，选 `7` 查看订阅。重装或切换模式后请重新导入链接。**配置和链接含凭据，请勿公开。**
+
+导出订阅时，若 `::` 监听启用了 `sockopt.v6only`，脚本只使用公网 IPv6 地址。无法取得匹配地址时，查看订阅会保留原链接文件。
 
 | 项目 | 位置或命令 |
 | --- | --- |

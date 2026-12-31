@@ -2,12 +2,12 @@
 # ==============================================================================
 # Xray VLESS Encryption 极简一键安装脚本
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.12.29
+# 版本: v26.12.31
 # ==============================================================================
 
 set -euo pipefail
 
-SCRIPT_VERSION="v26.12.29"
+SCRIPT_VERSION="v26.12.31"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
 XRAY_INSTALL_URL="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -144,6 +144,13 @@ service_account() {
     user=${user:-root}; group=${group:-$(id -gn "$user")}
     id "$user" >/dev/null 2>&1 && getent group "$group" >/dev/null 2>&1 || return 1
     printf '%s:%s\n' "$user" "$group"
+}
+
+# 停止后必须确认 inactive，查询失败或服务仍在切换时保留现场。
+stop_xray_unit() {
+    local state
+    systemctl stop xray && state=$(systemctl show -p ActiveState xray) &&
+        [[ $state == ActiveState=inactive ]]
 }
 
 xray_active_state() {
@@ -472,7 +479,7 @@ write_config() {
               else . end
             end) |
           if .outbounds != null then .outbounds |= map(
-            if .protocol == "freedom" then
+            if (.protocol // "" | ascii_downcase) == "freedom" then
               (if (.targetStrategy // "" | ascii_downcase) != "" and (.targetStrategy | ascii_downcase) != "asis" then .targetStrategy
                elif (.settings.targetStrategy // "") != "" then .settings.targetStrategy
                else .settings.domainStrategy // "" end) as $strategy |
@@ -639,7 +646,7 @@ public_ip() {
 link_config() {
     jq -ces '
       if length == 1 then .[0].inbounds[0] else empty end |
-      select(.protocol == "vless") |
+      select((.protocol // "" | ascii_downcase) == "vless") |
       (.settings.clients // .settings.users)[0] as $user |
       (if $user.flow == null or $user.flow == "" then .settings.flow else $user.flow end) as $flow |
       (.streamSettings.method // .streamSettings.network // "raw" | ascii_downcase) as $method |
@@ -648,7 +655,11 @@ link_config() {
              ($security == "none" or $security == "reality") and
              $flow == "xtls-rprx-vision" and $user.id and .port and
              (.settings.decryption | type == "string" and length > 0 and . != "none")) |
-      {uuid: $user.id, port, listen: (.listen // "::"), security: $security, decryption: .settings.decryption,
+      {uuid: $user.id, port, security: $security, decryption: .settings.decryption,
+       family: ((.listen // "::") as $listen |
+                if $listen == "::" or $listen == "" then
+                  if .streamSettings.sockopt.v6only == true then "6" else "" end
+                elif ($listen | contains(":")) then "6" else "4" end),
        reality: .streamSettings.realitySettings}' "$XRAY_CONFIG" 2>/dev/null
 }
 
@@ -672,18 +683,13 @@ show_subscription() {
         error "首个入站不是可导出的 VLESS Encryption（RAW/TCP + Vision）配置。"
         return 1
     }
-    local fields decryption listen required=''
-    fields=$(jq -r '[.uuid, .port, .decryption, .security, .listen] | @tsv' <<< "$cfg") || return 1
-    IFS=$'\t' read -r uuid port decryption security listen <<< "$fields"
+    local fields decryption required
+    fields=$(jq -r '[.uuid, .port, .decryption, .security, .family] | @tsv' <<< "$cfg") || return 1
+    IFS=$'\t' read -r uuid port decryption security required <<< "$fields"
     encryption=$(<"$ENCRYPTION_INFO") || return 1
     if ! valid_port "$port" || ! valid_uuid "$uuid" || ! validate_encryption_pair "$decryption" "$encryption"; then
         error "客户端加密信息或配置参数无效，或与服务端不匹配，未生成订阅链接。"; return 1
     fi
-    case "$listen" in
-        ::|'') ;;
-        *:*) required=6 ;;
-        *) required=4 ;;
-    esac
     if ! address=$(public_ip "$required") ||
        [[ ( "$required" == 4 && "$address" == *:* ) || ( "$required" == 6 && "$address" != *:* ) ]]; then
         error "无法获取与入站监听匹配的公网 IP，未生成订阅。"; return 1
@@ -846,7 +852,7 @@ uninstall_xray() {
     print_step 1 3 "正在停止并卸载 Xray..."
     was_active=$(xray_active_state) || return 1
     if [ -f /etc/systemd/system/xray.service ] || [ "$was_active" = true ]; then
-        systemctl stop xray || { error "停止 Xray 失败，已中止卸载。"; return 1; }
+        stop_xray_unit || { error "停止 Xray 失败，已中止卸载。"; return 1; }
         systemctl disable xray || { error "禁用 Xray 失败，已中止卸载。"; return 1; }
     fi
     stop_xray_processes || { error "无法确认 Xray 残留进程已停止，已中止卸载。"; return 1; }
@@ -914,7 +920,7 @@ on_exit() {
         elif [ -n "$ROLLBACK_DIR" ]; then
             [ ! -f "$ROLLBACK_DIR/was-active" ] || was_active=true
             RECOVERY_PENDING=true
-            if systemctl stop xray && stop_xray_processes && rollback_config true; then
+            if stop_xray_unit && stop_xray_processes && rollback_config true; then
                 if "$was_active"; then restart_xray || failed=true; fi
                 if ! "$failed"; then clear_rollback; fi
             else
@@ -1029,7 +1035,7 @@ restore_install_snapshot() {
     [[ -f "$INSTALL_ROLLBACK_DIR/xray.service" || -L "$INSTALL_ROLLBACK_DIR/xray.service" ]] || fresh=true
     was_active=$(xray_active_state) || return 1
     if [ -f /etc/systemd/system/xray.service ] || [ "$was_active" = true ]; then
-        if ! systemctl stop xray; then
+        if ! stop_xray_unit; then
             error "停止 Xray 失败，未覆盖文件；快照保留在 $INSTALL_ROLLBACK_DIR"; return 1
         fi
         if [ "$fresh" = true ] && ! systemctl disable --now xray; then
@@ -1223,7 +1229,7 @@ restore_running_state() {
     if [[ -f $INSTALL_ROLLBACK_DIR/was-active || ( ! -e $unit && ! -L $unit ) ]]; then
         restart_xray
     else
-        systemctl stop xray && [[ $(xray_active_state) == false ]]
+        stop_xray_unit
     fi
 }
 
@@ -1455,7 +1461,7 @@ modify_config() {
     if [ "$was_active" = true ] && ! restart_xray; then
         error "正在回滚配置。"
         RECOVERY_PENDING=true
-        systemctl stop xray || { error "停止 Xray 失败，快照保留在 $ROLLBACK_DIR"; return 1; }
+        stop_xray_unit || { error "停止 Xray 失败，快照保留在 $ROLLBACK_DIR"; return 1; }
         stop_xray_processes || { error "残留进程未退出，快照保留在 $ROLLBACK_DIR"; return 1; }
         rollback_config true || return 1
         if ! restart_xray; then
